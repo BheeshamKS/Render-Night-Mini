@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "render-night-mini"
+version = "0.1.0a0"
+description = "A small Blender queue renderer."
+requires-python = ">=3.11"
+dependencies = [
+    "PySide6-Essentials>=6.7",
+]
+
+[project.optional-dependencies]
+dev = [
+    "PyInstaller>=6.10",
+    "pytest>=8.0",
+]
+
+[project.gui-scripts]
+render-night-mini = "render_night_mini.__main__:main"
+
+[tool.setuptools.packages.find]
+include = ["render_night_mini*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

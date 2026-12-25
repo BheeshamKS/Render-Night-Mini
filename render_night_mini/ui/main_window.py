@@ -1,0 +1,542 @@
+"""The single Render Night Mini window."""
+
+from __future__ import annotations
+
+import html
+import os
+from collections.abc import Callable
+from datetime import datetime
+from typing import Any
+
+from PySide6.QtCore import Qt, Signal
+from PySide6.QtGui import QDragEnterEvent, QDropEvent
+from PySide6.QtWidgets import (
+    QCheckBox,
+    QComboBox,
+    QFileDialog,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QMainWindow,
+    QProgressBar,
+    QPushButton,
+    QSizePolicy,
+    QTextEdit,
+    QToolButton,
+    QVBoxLayout,
+    QWidget,
+)
+
+from .. import APP_NAME, __version__
+from ..config import SettingsStore
+from ..models import RenderItem
+from .theme import ORANGE, BLUE_SOFT, GREEN, MUTED, RED, stylesheet
+from .widgets import FileListWidget, blend_paths_from_mime, has_blend_urls
+
+LOG_COLORS = {
+    "info": "#cfcfcf",
+    "muted": MUTED,
+    "command": BLUE_SOFT,
+    "success": GREEN,
+    "warning": "#ffc266",
+    "error": RED,
+}
+
+SECTION_NAMES = {"blender": "Blender", "files": "Files", "options": "Options", "transport": "Transport"}
+
+
+class MainWindow(QMainWindow):
+    """All controls of the app live on this one vertically resizable screen."""
+
+    history_loaded = Signal(str)
+
+    def __init__(self, store: SettingsStore | None = None, parent=None):
+        super().__init__(parent)
+        self.store = store or SettingsStore()
+        self._running = False
+        self._paused = False
+        self._log_unseen = 0
+        self._history_by_id: dict[str, Any] = {}
+        self._last_add_dir = os.path.expanduser("~")
+
+        # Callbacks are connected by the queue engine in later phases.
+        self.render_handler: Callable[[], None] | None = None
+        self.pause_handler: Callable[[], None] | None = None
+        self.stop_handler: Callable[[], None] | None = None
+        self.close_handler: Callable[[], None] | None = None
+
+        self.setWindowTitle(APP_NAME)
+        self.setObjectName("mainWindow")
+        self.setFixedWidth(420)
+        self.setMinimumHeight(520)
+        self.resize(420, 840)
+        self.setAcceptDrops(True)
+        self.setStyleSheet(stylesheet())
+
+        self._build_ui()
+        self._apply_saved_settings()
+        self._refresh_history_combo()
+        self._refresh_controls()
+
+    # ------------------------------------------------------------------ UI
+    def _build_ui(self) -> None:
+        root = QWidget()
+        root.setObjectName("root")
+        self.setCentralWidget(root)
+        outer = QVBoxLayout(root)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+
+        # Small brand strip.
+        header = QFrame()
+        header.setObjectName("headerBar")
+        header.setFixedHeight(32)
+        header_layout = QHBoxLayout(header)
+        header_layout.setContentsMargins(12, 0, 12, 0)
+        header_layout.setSpacing(8)
+        brand_bar = QFrame()
+        brand_bar.setObjectName("brandBar")
+        brand_bar.setFixedSize(4, 14)
+        brand = QLabel("RENDER NIGHT MINI")
+        brand.setObjectName("brandTitle")
+        self.header_meta = QLabel("0 files")
+        self.header_meta.setObjectName("headerMeta")
+        header_layout.addWidget(brand_bar)
+        header_layout.addWidget(brand)
+        header_layout.addStretch(1)
+        header_layout.addWidget(self.header_meta)
+        outer.addWidget(header)
+
+        body = QWidget()
+        outer.addWidget(body, 1)
+        layout = QVBoxLayout(body)
+        layout.setContentsMargins(12, 9, 12, 10)
+        layout.setSpacing(7)
+
+        # 1. Blender path.
+        blender_panel = QFrame()
+        blender_panel.setObjectName("panel")
+        blender_layout = QVBoxLayout(blender_panel)
+        blender_layout.setContentsMargins(9, 6, 9, 7)
+        blender_layout.setSpacing(3)
+        blender_title = QLabel("BLENDER")
+        blender_title.setObjectName("sectionLabel")
+        blender_row = QHBoxLayout()
+        blender_row.setContentsMargins(0, 0, 0, 0)
+        blender_row.setSpacing(6)
+        self.blender_combo = QComboBox()
+        self.blender_combo.setObjectName("blenderCombo")
+        self.blender_combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.blender_combo.setMinimumWidth(60)
+        self.blender_combo.setToolTip("Blender executable used for the queue")
+        self.browse_blender_button = QPushButton("Browse")
+        self.browse_blender_button.setObjectName("browseBlenderButton")
+        self.browse_blender_button.setToolTip("Choose a Blender executable")
+        self.browse_blender_button.setFixedWidth(68)
+        blender_row.addWidget(self.blender_combo, 1)
+        blender_row.addWidget(self.browse_blender_button)
+        blender_layout.addWidget(blender_title)
+        blender_layout.addLayout(blender_row)
+        layout.addWidget(blender_panel)
+
+        # 2. Add files.
+        self.add_files_button = QPushButton("Add .blend files")
+        self.add_files_button.setObjectName("addFilesButton")
+        self.add_files_button.setToolTip("Add one or more .blend files (Ctrl+O)")
+        self.add_files_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.add_files_button.setShortcut("Ctrl+O")
+        layout.addWidget(self.add_files_button)
+
+        # 3. File list.
+        self.file_list = FileListWidget()
+        layout.addWidget(self.file_list, 1)
+
+        # 4. Shutdown and sound.
+        options_panel = QFrame()
+        options_panel.setObjectName("panel")
+        options_layout = QHBoxLayout(options_panel)
+        options_layout.setContentsMargins(10, 6, 10, 6)
+        options_layout.setSpacing(14)
+        self.shutdown_check = QCheckBox("Shut down when done")
+        self.shutdown_check.setObjectName("shutdownCheck")
+        self.shutdown_check.setToolTip("Shut down the computer after the queue finishes")
+        self.sound_check = QCheckBox("Sound")
+        self.sound_check.setObjectName("soundCheck")
+        self.sound_check.setToolTip("Play a short sound when a file finishes")
+        options_layout.addWidget(self.shutdown_check)
+        options_layout.addWidget(self.sound_check)
+        options_layout.addStretch(1)
+        layout.addWidget(options_panel)
+
+        # 5. Render / Pause / Stop, progress and current frame.
+        transport_panel = QFrame()
+        transport_panel.setObjectName("panel")
+        transport_layout = QVBoxLayout(transport_panel)
+        transport_layout.setContentsMargins(9, 8, 9, 8)
+        transport_layout.setSpacing(7)
+        buttons_row = QHBoxLayout()
+        buttons_row.setContentsMargins(0, 0, 0, 0)
+        buttons_row.setSpacing(6)
+        self.render_button = QPushButton("Render")
+        self.render_button.setObjectName("renderButton")
+        self.render_button.setToolTip("Render checked files (F5)")
+        self.render_button.setShortcut("F5")
+        self.render_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.render_button.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.pause_button = QPushButton("Pause")
+        self.pause_button.setObjectName("pauseButton")
+        self.pause_button.setToolTip("Kill the current render and keep finished frames")
+        self.pause_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.pause_button.setFixedWidth(84)
+        self.stop_button = QPushButton("Stop")
+        self.stop_button.setObjectName("stopButton")
+        self.stop_button.setToolTip("Stop the queue")
+        self.stop_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.stop_button.setFixedWidth(70)
+        buttons_row.addWidget(self.render_button, 1)
+        buttons_row.addWidget(self.pause_button)
+        buttons_row.addWidget(self.stop_button)
+        transport_layout.addLayout(buttons_row)
+
+        progress_row = QHBoxLayout()
+        progress_row.setContentsMargins(0, 0, 0, 0)
+        progress_row.setSpacing(8)
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setObjectName("progressBar")
+        self.progress_bar.setRange(0, 1000)
+        self.progress_bar.setValue(0)
+        self.progress_bar.setTextVisible(False)
+        self.progress_bar.setToolTip("Queue progress")
+        self.current_frame_label = QLabel("Frame: —")
+        self.current_frame_label.setObjectName("currentFrameLabel")
+        self.current_frame_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.current_frame_label.setMinimumWidth(86)
+        progress_row.addWidget(self.progress_bar, 1)
+        progress_row.addWidget(self.current_frame_label)
+        transport_layout.addLayout(progress_row)
+        layout.addWidget(transport_panel)
+
+        # 6. Log, collapsed by default.
+        log_panel = QFrame()
+        log_panel.setObjectName("panel")
+        log_layout = QVBoxLayout(log_panel)
+        log_layout.setContentsMargins(8, 5, 8, 7)
+        log_layout.setSpacing(4)
+        self.log_toggle = QPushButton("▸  LOG")
+        self.log_toggle.setObjectName("logToggle")
+        self.log_toggle.setCheckable(True)
+        self.log_toggle.setChecked(False)
+        self.log_toggle.setFixedHeight(20)
+        self.log_toggle.setToolTip("Show or hide the log")
+        self.log_toggle.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.log_toggle.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.log_output = QTextEdit()
+        self.log_output.setObjectName("logOutput")
+        self.log_output.setReadOnly(True)
+        self.log_output.setAcceptRichText(True)
+        self.log_output.setMinimumHeight(112)
+        self.log_output.setMaximumHeight(170)
+        self.log_output.setVisible(False)
+        self.log_output.setToolTip("Messages from Render Night Mini and Blender")
+        log_layout.addWidget(self.log_toggle)
+        log_layout.addWidget(self.log_output)
+        layout.addWidget(log_panel)
+
+        # 7. History dropdown.
+        self.history_combo = QComboBox()
+        self.history_combo.setObjectName("historyCombo")
+        self.history_combo.setToolTip("Load a saved queue without starting it")
+        layout.addWidget(self.history_combo)
+
+        # Signals.
+        self.browse_blender_button.clicked.connect(self.choose_blender)
+        self.blender_combo.currentIndexChanged.connect(self._on_blender_changed)
+        self.add_files_button.clicked.connect(self.choose_blend_files)
+        self.file_list.changed.connect(self._on_queue_changed)
+        self.file_list.files_dropped.connect(self.add_blend_paths)
+        self.shutdown_check.toggled.connect(self._on_shutdown_toggled)
+        self.sound_check.toggled.connect(self._on_sound_toggled)
+        self.render_button.clicked.connect(self._on_render_clicked)
+        self.pause_button.clicked.connect(self._on_pause_clicked)
+        self.stop_button.clicked.connect(self._on_stop_clicked)
+        self.log_toggle.toggled.connect(self._set_log_expanded)
+        self.history_combo.activated.connect(self._on_history_activated)
+
+        self._set_log_expanded(False)
+
+    # ------------------------------------------------------------- settings
+    def _apply_saved_settings(self) -> None:
+        self.shutdown_check.setChecked(self.store.shutdown_when_done)
+        self.sound_check.setChecked(self.store.sound)
+        self.set_blender_installations([])
+        if self.store.blender_path:
+            self.add_custom_blender(self.store.blender_path, select=True, persist=False)
+
+    def _on_shutdown_toggled(self, checked: bool) -> None:
+        self.store.shutdown_when_done = bool(checked)
+        self.store.save()
+
+    def _on_sound_toggled(self, checked: bool) -> None:
+        self.store.sound = bool(checked)
+        self.store.save()
+
+    # ------------------------------------------------------------ Blender
+    @staticmethod
+    def _install_fields(entry: Any) -> tuple[str, str]:
+        if isinstance(entry, dict):
+            return str(entry.get("path", "")), str(entry.get("version", ""))
+        if hasattr(entry, "path"):
+            return str(entry.path), str(getattr(entry, "version", ""))
+        return str(entry), ""
+
+    def set_blender_installations(self, installs: list[Any]) -> None:
+        """Fill the Blender dropdown. Entries are expected newest first."""
+
+        saved = self.store.blender_path
+        self.blender_combo.blockSignals(True)
+        self.blender_combo.clear()
+        seen: set[str] = set()
+        for entry in installs:
+            path, version = self._install_fields(entry)
+            if not path or path in seen:
+                continue
+            seen.add(path)
+            label = f"{version}  ·  {path}" if version else path
+            self.blender_combo.addItem(label, path)
+            self.blender_combo.setItemData(self.blender_combo.count() - 1, path, Qt.ItemDataRole.ToolTipRole)
+
+        if not self.blender_combo.count():
+            if saved:
+                self.blender_combo.addItem(f"Custom  ·  {saved}", saved)
+            else:
+                self.blender_combo.addItem("No Blender found", None)
+
+        selected_index = self.blender_combo.findData(saved) if saved else 0
+        if selected_index < 0:
+            selected_index = 0
+        self.blender_combo.setCurrentIndex(selected_index)
+        chosen = self.blender_combo.currentData()
+        if chosen and chosen != saved:
+            self.store.blender_path = chosen
+            self.store.save()
+        self.blender_combo.blockSignals(False)
+        self._refresh_controls()
+
+    def add_custom_blender(self, path: str, select: bool = True, persist: bool = True) -> None:
+        path = os.path.expanduser(str(path))
+        existing = self.blender_combo.findData(path)
+        if existing < 0:
+            if self.blender_combo.count() == 1 and self.blender_combo.itemData(0) is None:
+                self.blender_combo.clear()
+            self.blender_combo.insertItem(0, f"Custom  ·  {path}", path)
+            self.blender_combo.setItemData(0, path, Qt.ItemDataRole.ToolTipRole)
+            existing = 0
+        if select:
+            self.blender_combo.setCurrentIndex(existing)
+            self.store.blender_path = path
+            if persist:
+                self.store.save()
+        self._refresh_controls()
+
+    def choose_blender(self) -> None:
+        start = self.selected_blender_path() or os.path.expanduser("~")
+        path, _filter = QFileDialog.getOpenFileName(self, "Choose the Blender executable", start)
+        if path:
+            self.add_custom_blender(path)
+            self.append_log(f"Blender executable set to {path}", "muted")
+
+    def selected_blender_path(self) -> str | None:
+        data = self.blender_combo.currentData()
+        return str(data) if data else None
+
+    def _on_blender_changed(self, _index: int) -> None:
+        path = self.selected_blender_path()
+        if path:
+            self.store.blender_path = path
+            self.store.save()
+
+    # --------------------------------------------------------------- files
+    def choose_blend_files(self) -> None:
+        paths, _filter = QFileDialog.getOpenFileNames(
+            self, "Add .blend files", self._last_add_dir, "Blender files (*.blend);;All files (*)"
+        )
+        if paths:
+            self._last_add_dir = os.path.dirname(paths[0]) or self._last_add_dir
+            self.add_blend_paths(paths)
+
+    def add_blend_paths(self, paths: list[str]) -> list[RenderItem]:
+        added = self.file_list.add_paths(paths)
+        if added:
+            self.append_log(f"Added {len(added)} file{'s' if len(added) != 1 else ''} to the queue", "muted")
+        return added
+
+    def _on_queue_changed(self) -> None:
+        self._refresh_controls()
+
+    def _update_header_meta(self) -> None:
+        items = self.file_list.items()
+        if not items:
+            self.header_meta.setText("0 files")
+            return
+        checked = sum(1 for item in items if item.checked)
+        noun = "file" if len(items) == 1 else "files"
+        self.header_meta.setText(f"{len(items)} {noun}  ·  {checked} on")
+
+    # ----------------------------------------------------------- transport
+    def set_busy(self, running: bool, paused: bool = False) -> None:
+        self._running = bool(running)
+        self._paused = bool(paused) and self._running
+        self._refresh_controls()
+
+    def _refresh_controls(self) -> None:
+        self._update_header_meta()
+        busy = self._running or self._paused
+        errors = self.file_list.validation_errors()
+        can_render = self.file_list.can_render()
+
+        if self._paused:
+            self.render_button.setText("Resume")
+            self.render_button.setEnabled(True)
+        else:
+            self.render_button.setText("Render")
+            self.render_button.setEnabled(can_render and not self._running)
+
+        if errors and not busy:
+            _item_id, name, problem = errors[0]
+            self.render_button.setToolTip(f"Cannot render: {name}: {problem}")
+        elif self._running:
+            self.render_button.setToolTip("Rendering is in progress")
+        elif self._paused:
+            self.render_button.setToolTip("Resume from the cancelled frame")
+        else:
+            self.render_button.setToolTip("Render checked files (F5)")
+
+        self.pause_button.setEnabled(self._running and not self._paused)
+        self.stop_button.setEnabled(busy)
+
+        self.add_files_button.setEnabled(not busy)
+        self.browse_blender_button.setEnabled(not busy)
+        self.blender_combo.setEnabled(not busy and self.blender_combo.count() > 0)
+        self.history_combo.setEnabled(not busy and bool(self._history_by_id))
+        self.file_list.set_locked(busy)
+
+    def _on_render_clicked(self) -> None:
+        if callable(self.render_handler):
+            self.render_handler()
+            return
+        checked = self.file_list.checked_items()
+        self.append_log(
+            f"Render pressed for {len(checked)} file{'s' if len(checked) != 1 else ''}; render engine is not connected yet.",
+            "muted",
+        )
+
+    def _on_pause_clicked(self) -> None:
+        if callable(self.pause_handler):
+            self.pause_handler()
+
+    def _on_stop_clicked(self) -> None:
+        if callable(self.stop_handler):
+            self.stop_handler()
+
+    def set_progress(self, fraction: float | None, current_frame: int | None = None) -> None:
+        """Set queue progress (0..1) and the current frame label."""
+
+        if fraction is None:
+            self.progress_bar.setValue(0)
+        else:
+            self.progress_bar.setValue(max(0, min(1000, int(round(fraction * 1000)))))
+        if current_frame is None:
+            self.current_frame_label.setText("Frame: —")
+        else:
+            self.current_frame_label.setText(f"Frame: {current_frame}")
+
+    def reset_progress(self) -> None:
+        self.set_progress(0, None)
+
+    # ----------------------------------------------------------------- log
+    def _set_log_expanded(self, expanded: bool) -> None:
+        self.log_toggle.blockSignals(True)
+        self.log_toggle.setChecked(bool(expanded))
+        self.log_toggle.blockSignals(False)
+        self.log_output.setVisible(bool(expanded))
+        if expanded:
+            self._log_unseen = 0
+            self.log_toggle.setText("▾  LOG")
+            self.log_output.verticalScrollBar().setValue(self.log_output.verticalScrollBar().maximum())
+        else:
+            self.log_toggle.setText("▸  LOG" + (f"  ({self._log_unseen})" if self._log_unseen else ""))
+
+    def append_log(self, message: str, level: str = "info") -> None:
+        stamp = datetime.now().strftime("%H:%M:%S")
+        color = LOG_COLORS.get(level, LOG_COLORS["info"])
+        escaped = html.escape(str(message)).replace("\n", "<br>")
+        self.log_output.append(
+            f'<span style="color:#7a7a7a">[{stamp}]</span> <span style="color:{color}">{escaped}</span>'
+        )
+        if not self.log_toggle.isChecked():
+            self._log_unseen += 1
+            self.log_toggle.setText(f"▸  LOG  ({self._log_unseen})")
+
+    def clear_log(self) -> None:
+        self.log_output.clear()
+
+    # ------------------------------------------------------------- history
+    def _refresh_history_combo(self) -> None:
+        entries = self.store.history_entries()
+        self._history_by_id = {entry.id: entry for entry in entries}
+        self.history_combo.blockSignals(True)
+        self.history_combo.clear()
+        self.history_combo.addItem("History  ·  select a saved queue", None)
+        for entry in entries:
+            self.history_combo.addItem(entry.label(), entry.id)
+            tip = "\n".join(item.display_name for item in entry.items) or "Empty queue"
+            self.history_combo.setItemData(self.history_combo.count() - 1, tip, Qt.ItemDataRole.ToolTipRole)
+        if not entries:
+            self.history_combo.setItemText(0, "History  ·  no saved queues yet")
+        self.history_combo.setCurrentIndex(0)
+        self.history_combo.blockSignals(False)
+        self._refresh_controls()
+
+    def refresh_history(self) -> None:
+        self._refresh_history_combo()
+
+    def _on_history_activated(self, index: int) -> None:
+        entry_id = self.history_combo.itemData(index)
+        if entry_id:
+            self.load_history_entry(str(entry_id))
+        self.history_combo.blockSignals(True)
+        self.history_combo.setCurrentIndex(0)
+        self.history_combo.blockSignals(False)
+
+    def load_history_entry(self, entry_id: str) -> bool:
+        entry = self._history_by_id.get(entry_id)
+        if entry is None:
+            entry = next((item for item in self.store.history_entries() if item.id == entry_id), None)
+        if entry is None:
+            return False
+        self.file_list.set_items([item.copy() for item in entry.items])
+        self.append_log(f"Loaded saved queue from {entry.created_at} — not started.", "muted")
+        self.history_loaded.emit(entry_id)
+        self._refresh_controls()
+        return True
+
+    # ----------------------------------------------------------- drag/drop
+    def dragEnterEvent(self, event: QDragEnterEvent) -> None:
+        if has_blend_urls(event.mimeData()):
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dropEvent(self, event: QDropEvent) -> None:
+        paths = blend_paths_from_mime(event.mimeData())
+        if paths and not (self._running or self._paused):
+            event.acceptProposedAction()
+            self.add_blend_paths(paths)
+        else:
+            event.ignore()
+
+    # --------------------------------------------------------------- close
+    def closeEvent(self, event) -> None:  # type: ignore[override]
+        if callable(self.close_handler):
+            self.close_handler()
+        event.accept()
