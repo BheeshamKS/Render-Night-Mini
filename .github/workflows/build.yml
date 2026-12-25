@@ -45,7 +45,7 @@ jobs:
 
       - name: Smoke-test AppImage window
         run: |
-          sudo apt-get install -y --no-install-recommends xvfb xdotool
+          sudo apt-get install -y --no-install-recommends xvfb xdotool libegl1 libgl1
           export APPIMAGE_EXTRACT_AND_RUN=1
           export RNM_DATA_DIR="$(mktemp -d)"
           export RNM_DISABLE_SOUND=1 RNM_DISABLE_STAY_AWAKE=1 RNM_DRY_RUN_SHUTDOWN=1
