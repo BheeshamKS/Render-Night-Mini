@@ -28,6 +28,13 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install "PySide6-Essentials>=6.7,<7" "PyInstaller>=6.10,<7"
 
+      - name: Install Qt X11 runtime libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libxkbcommon-x11-0 libxcb-cursor0 libxcb-icccm4 libxcb-image0 \
+            libxcb-keysyms1 libxcb-render-util0 libxcb-shape0 libxcb-util1 libxcb-xkb1
+
       - name: Build executable
         run: python -m PyInstaller --noconfirm --clean packaging/render-night-mini.spec
 
@@ -35,6 +42,33 @@ jobs:
         run: |
           bash packaging/build_appimage.sh dist/RenderNightMini "${RNM_VERSION}" "dist/RenderNightMini-${RNM_VERSION}-x86_64.AppImage"
           chmod +x "dist/RenderNightMini-${RNM_VERSION}-x86_64.AppImage"
+
+      - name: Smoke-test AppImage window
+        run: |
+          sudo apt-get install -y --no-install-recommends xvfb xdotool
+          export APPIMAGE_EXTRACT_AND_RUN=1
+          export RNM_DATA_DIR="$(mktemp -d)"
+          export RNM_DISABLE_SOUND=1 RNM_DISABLE_STAY_AWAKE=1 RNM_DRY_RUN_SHUTDOWN=1
+          xvfb-run -a -s "-screen 0 800x900x24 -nolisten tcp" bash -c '
+            set -euo pipefail
+            "./dist/RenderNightMini-${RNM_VERSION}-x86_64.AppImage" > /tmp/rnm-smoke.log 2>&1 &
+            app=$!
+            found=""
+            for i in $(seq 1 100); do
+              found="$(xdotool search --onlyvisible --name "^Render Night Mini$" 2>/dev/null | head -1 || true)"
+              [ -n "$found" ] && break
+              sleep 0.2
+            done
+            if [ -z "$found" ]; then
+              echo "AppImage window did not open"
+              cat /tmp/rnm-smoke.log
+              kill "$app" 2>/dev/null || true
+              exit 1
+            fi
+            echo "AppImage window opened: $found"
+            kill "$app" 2>/dev/null || true
+            for pid in $(pgrep -x RenderNightMini 2>/dev/null || true); do kill "$pid" 2>/dev/null || true; done
+          '
 
       - uses: actions/upload-artifact@v4
         with:
