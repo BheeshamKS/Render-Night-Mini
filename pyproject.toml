@@ -24,6 +24,9 @@ render-night-mini = "render_night_mini.__main__:main"
 [tool.setuptools.packages.find]
 include = ["render_night_mini*"]
 
+[tool.setuptools.package-data]
+render_night_mini = ["resources/*", "blender_scripts/*.py"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"

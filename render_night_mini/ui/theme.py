@@ -401,6 +401,42 @@ QToolTip {{
     border: 1px solid #4a4a4a;
     padding: 3px 5px;
 }}
+QWidget#shutdownOverlay {{
+    background: rgba(15, 15, 15, 244);
+    border: 2px solid {orange};
+    border-radius: 8px;
+}}
+QLabel#shutdownTitle {{
+    color: {orange};
+    font-size: 11px;
+    font-weight: 800;
+}}
+QLabel#shutdownCountdown {{
+    color: #ffffff;
+    font-size: 27px;
+    font-weight: 800;
+}}
+QLabel#shutdownHint {{
+    color: #b8b8b8;
+    font-size: 12px;
+}}
+QPushButton#shutdownCancelButton {{
+    background: {orange};
+    border: 2px solid {orangeHover};
+    border-radius: 7px;
+    color: #161616;
+    font-size: 18px;
+    font-weight: 800;
+    min-height: 58px;
+    padding: 10px 14px;
+}}
+QPushButton#shutdownCancelButton:hover {{
+    background: {orangeHover};
+    border-color: #ffc27a;
+}}
+QPushButton#shutdownCancelButton:pressed {{
+    background: #d9700d;
+}}
 """.format(
     text=TEXT,
     bg=BG,

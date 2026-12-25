@@ -56,7 +56,7 @@ def build(spec: dict) -> None:
     audio = spec.get("audio")
     if audio:
         # A VSE sound strip is how Blender scenes carry audio for video output.
-        editor = scene.sequence_editor_create()
+        editor = scene.sequence_editor or scene.sequence_editor_create()
         strip = editor.strips.new_sound("Tone", audio, channel=4, frame_start=1)
         if spec.get("audio_offset"):
             strip.frame_start = int(spec["audio_offset"]) + 1
@@ -91,7 +91,7 @@ def build(spec: dict) -> None:
         ffmpeg.audio_bitrate = int(spec.get("audio_bitrate", 128))
         ffmpeg.audio_mixrate = int(spec.get("audio_mixrate", 48000))
         ffmpeg.audio_channels = spec.get("audio_channels", "STEREO")
-        editor = scene.sequence_editor_create()
+        editor = scene.sequence_editor or scene.sequence_editor_create()
         frames_dir = spec["vse_frames_dir"]
         first = os.path.join(frames_dir, "frame_0001.png")
         strip = editor.strips.new_image("Clip", first, channel=1, frame_start=1)

@@ -5,6 +5,10 @@ from __future__ import annotations
 import os
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+# Never shut down, block sleep or play sound on the developer's machine in tests.
+os.environ.setdefault("RNM_DRY_RUN_SHUTDOWN", "1")
+os.environ.setdefault("RNM_DISABLE_STAY_AWAKE", "1")
+os.environ.setdefault("RNM_DISABLE_SOUND", "1")
 
 import pytest
 

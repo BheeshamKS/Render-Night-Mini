@@ -9,7 +9,7 @@ from collections.abc import Callable
 from datetime import datetime
 from typing import Any
 
-from PySide6.QtCore import QObject, Qt, Signal
+from PySide6.QtCore import QObject, Qt, QTimer, Signal
 from PySide6.QtGui import QDragEnterEvent, QDropEvent
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -32,6 +32,9 @@ from ..blender_detect import detect_blenders
 from ..config import SettingsStore
 from ..engine import STATE_PAUSED, STATE_RUNNING, QueueEngine
 from ..models import RenderItem
+from ..power import perform_shutdown
+from ..sound import play_todung
+from ..stay_awake import StayAwake
 from .theme import BLUE_SOFT, GREEN, MUTED, RED, stylesheet
 from .widgets import FileListWidget, blend_paths_from_mime, has_blend_urls
 
@@ -52,6 +55,7 @@ class MainWindow(QMainWindow):
     """All controls of the app live on this one vertically resizable screen."""
 
     history_loaded = Signal(str)
+    SHUTDOWN_DEFAULT_SECONDS = 10
 
     def __init__(self, store: SettingsStore | None = None, parent=None):
         super().__init__(parent)
@@ -66,6 +70,19 @@ class MainWindow(QMainWindow):
         self._scan_bridge.finished.connect(self._on_blender_scan_finished)
         self._scan_started = False
         self._scan_running = False
+        self._is_closing = False
+
+        # Phase 5: shutdown countdown, stay-awake and sound hooks. Tests can
+        # replace these attributes with fakes without touching real systems.
+        self.shutdown_countdown_seconds = self.SHUTDOWN_DEFAULT_SECONDS
+        self._shutdown_remaining = 0
+        self.shutdown_handler: Callable[[], Any] = perform_shutdown
+        self.sound_player: Callable[[], Any] = play_todung
+        self.stay_awake = StayAwake()
+        self._shutdown_timer = QTimer(self)
+        self._shutdown_timer.setInterval(1000)
+        self._shutdown_timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self._shutdown_timer.timeout.connect(self._on_shutdown_tick)
 
         # Callbacks are connected by the queue engine in later phases.
         self.render_handler: Callable[[], None] | None = None
@@ -256,6 +273,40 @@ class MainWindow(QMainWindow):
         self.history_combo.setToolTip("Load a saved queue without starting it")
         layout.addWidget(self.history_combo)
 
+        # Shutdown countdown overlay: covers this one window, never a new window.
+        self.shutdown_overlay = QWidget(root)
+        self.shutdown_overlay.setObjectName("shutdownOverlay")
+        self.shutdown_overlay.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        overlay_layout = QVBoxLayout(self.shutdown_overlay)
+        overlay_layout.setContentsMargins(28, 30, 28, 30)
+        overlay_layout.setSpacing(14)
+        overlay_layout.addStretch(1)
+        self.shutdown_title = QLabel("QUEUE FINISHED")
+        self.shutdown_title.setObjectName("shutdownTitle")
+        self.shutdown_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.shutdown_countdown_label = QLabel("Shutting down in 10 seconds")
+        self.shutdown_countdown_label.setObjectName("shutdownCountdown")
+        self.shutdown_countdown_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.shutdown_countdown_label.setWordWrap(True)
+        self.shutdown_hint = QLabel("Press the button to stay on this computer.")
+        self.shutdown_hint.setObjectName("shutdownHint")
+        self.shutdown_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.shutdown_hint.setWordWrap(True)
+        self.shutdown_cancel_button = QPushButton("Do not shut down")
+        self.shutdown_cancel_button.setObjectName("shutdownCancelButton")
+        self.shutdown_cancel_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.shutdown_cancel_button.setMinimumHeight(58)
+        self.shutdown_cancel_button.setToolTip("Cancel the shutdown and keep the computer on")
+        self.shutdown_cancel_button.clicked.connect(lambda _checked=False: self.cancel_shutdown_countdown())
+        overlay_layout.addWidget(self.shutdown_title)
+        overlay_layout.addWidget(self.shutdown_countdown_label)
+        overlay_layout.addWidget(self.shutdown_hint)
+        overlay_layout.addSpacing(10)
+        overlay_layout.addWidget(self.shutdown_cancel_button)
+        overlay_layout.addStretch(1)
+        self.shutdown_overlay.hide()
+        self.shutdown_overlay.setGeometry(root.rect())
+
         # Signals.
         self.browse_blender_button.clicked.connect(self.choose_blender)
         self.blender_combo.currentIndexChanged.connect(self._on_blender_changed)
@@ -336,6 +387,8 @@ class MainWindow(QMainWindow):
         self.close_handler = engine.shutdown_on_close
 
         if engine.state == STATE_PAUSED:
+            self.stay_awake.release()
+            self.cancel_shutdown_countdown(log=False)
             items = engine.paused_items()
             self.file_list.set_items(items)
             for item_id, state, message in engine.paused_row_states():
@@ -380,19 +433,36 @@ class MainWindow(QMainWindow):
 
     def _on_engine_state(self, state: str) -> None:
         if state == STATE_RUNNING:
+            # A new queue (or Resume) cancels any leftover shutdown countdown.
+            if self._shutdown_timer.isActive() or self.shutdown_overlay.isVisible():
+                self.cancel_shutdown_countdown(log=False)
+            if not self.stay_awake.acquire():
+                self.append_log("Could not block system sleep on this system.", "warning")
             self.set_busy(True, False)
         elif state == STATE_PAUSED:
+            self.stay_awake.release()
             self.set_busy(True, True)
         else:
+            self.stay_awake.release()
             self.set_busy(False, False)
 
     def _on_engine_file_finished(self, _item_id: str) -> None:
-        # Sound is connected in the sound phase.
-        pass
+        if not self.sound_check.isChecked():
+            return
+        player = self.sound_player
+        if callable(player):
+            try:
+                player()
+            except Exception:
+                pass
 
     def _on_engine_queue_finished(self, _all_ok: bool) -> None:
-        # Shutdown countdown is connected in the finish phase.
-        pass
+        # Natural finish only (Stop never emits queue_finished). Failed files
+        # do not stop the countdown: the queue still finished.
+        if self._is_closing:
+            return
+        if self.shutdown_check.isChecked():
+            self.start_shutdown_countdown()
 
     def _on_shutdown_toggled(self, checked: bool) -> None:
         self.store.shutdown_when_done = bool(checked)
@@ -658,8 +728,87 @@ class MainWindow(QMainWindow):
         else:
             event.ignore()
 
+    # ------------------------------------------------- shutdown countdown
+    def is_shutdown_countdown_active(self) -> bool:
+        return self._shutdown_timer.isActive() and self.shutdown_overlay.isVisible()
+
+    def _sync_shutdown_overlay_geometry(self) -> None:
+        root = self.centralWidget()
+        overlay = getattr(self, "shutdown_overlay", None)
+        if root is not None and overlay is not None:
+            overlay.setGeometry(root.rect())
+
+    def _update_shutdown_label(self) -> None:
+        remaining = max(0, int(self._shutdown_remaining))
+        self.shutdown_countdown_label.setText(
+            f"Shutting down in {remaining} second{'s' if remaining != 1 else ''}"
+        )
+
+    def start_shutdown_countdown(self, seconds: int | None = None) -> None:
+        total = self.shutdown_countdown_seconds if seconds is None else seconds
+        total = max(1, int(total))
+        self._shutdown_timer.stop()
+        self._shutdown_remaining = total
+        self._update_shutdown_label()
+        self._sync_shutdown_overlay_geometry()
+        self.shutdown_overlay.show()
+        self.shutdown_overlay.raise_()
+        self.shutdown_cancel_button.setFocus(Qt.FocusReason.OtherFocusReason)
+        self._shutdown_timer.start()
+        self.append_log(
+            f"Queue finished. Shutting down in {total} second{'s' if total != 1 else ''}.",
+            "warning",
+        )
+
+    def _on_shutdown_tick(self) -> None:
+        if self._shutdown_remaining > 0:
+            self._shutdown_remaining -= 1
+        if self._shutdown_remaining > 0:
+            self._update_shutdown_label()
+            return
+        self._shutdown_timer.stop()
+        self.shutdown_overlay.hide()
+        self._run_shutdown()
+
+    def _run_shutdown(self) -> None:
+        handler = self.shutdown_handler
+        if not callable(handler):
+            return
+        try:
+            result = handler()
+        except Exception as exc:
+            self.append_log(f"Could not shut down: {exc}", "error")
+            return
+        if isinstance(result, dict):
+            if result.get("dry_run"):
+                command = " ".join(str(part) for part in (result.get("command") or []))
+                self.append_log(f"Shutdown dry run: would run {command}", "warning")
+            elif result.get("ok"):
+                self.append_log("Shutting down now.", "warning")
+            else:
+                self.append_log(f"Could not shut down: {result.get('error') or 'command failed'}", "error")
+        elif result is False:
+            self.append_log("Could not shut down.", "error")
+        else:
+            self.append_log("Shutting down now.", "warning")
+
+    def cancel_shutdown_countdown(self, log: bool = True) -> None:
+        was_active = self._shutdown_timer.isActive() or self.shutdown_overlay.isVisible()
+        self._shutdown_timer.stop()
+        self.shutdown_overlay.hide()
+        self._shutdown_remaining = 0
+        if log and was_active:
+            self.append_log("Shutdown cancelled.", "info")
+
+    def resizeEvent(self, event) -> None:  # type: ignore[override]
+        super().resizeEvent(event)
+        self._sync_shutdown_overlay_geometry()
+
     # --------------------------------------------------------------- close
     def closeEvent(self, event) -> None:  # type: ignore[override]
+        self._is_closing = True
+        self.cancel_shutdown_countdown(log=False)
+        self.stay_awake.release()
         if callable(self.close_handler):
             self.close_handler()
         event.accept()
