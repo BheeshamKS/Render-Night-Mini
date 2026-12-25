@@ -9,11 +9,10 @@ from collections.abc import Callable
 from datetime import datetime
 from typing import Any
 
-from PySide6.QtCore import QObject, Qt, QTimer, Signal
+from PySide6.QtCore import QObject, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QDragEnterEvent, QDropEvent
 from PySide6.QtWidgets import (
     QCheckBox,
-    QComboBox,
     QFileDialog,
     QFrame,
     QHBoxLayout,
@@ -35,17 +34,18 @@ from ..models import RenderItem
 from ..power import perform_shutdown
 from ..sound import play_todung
 from ..stay_awake import StayAwake
-from .theme import BLUE_SOFT, GREEN, MUTED, RED, stylesheet
-from .widgets import FileListWidget, blend_paths_from_mime, has_blend_urls
+from . import theme
+from .theme import LOG_COLORS, LOG_TIMESTAMP, Sizes as S, icon, icon_pixmap, stylesheet
+from .widgets import (
+    ComboBox,
+    FileListWidget,
+    JoinedGroup,
+    SectionPanel,
+    blend_paths_from_mime,
+    has_blend_urls,
+    property_label,
+)
 
-LOG_COLORS = {
-    "info": "#cfcfcf",
-    "muted": MUTED,
-    "command": BLUE_SOFT,
-    "success": GREEN,
-    "warning": "#ffc266",
-    "error": RED,
-}
 
 class _BlenderScanBridge(QObject):
     finished = Signal(list)
@@ -83,6 +83,10 @@ class MainWindow(QMainWindow):
         self._shutdown_timer.setInterval(1000)
         self._shutdown_timer.setTimerType(Qt.TimerType.PreciseTimer)
         self._shutdown_timer.timeout.connect(self._on_shutdown_tick)
+        self._min_height_timer = QTimer(self)
+        self._min_height_timer.setSingleShot(True)
+        self._min_height_timer.setInterval(0)
+        self._min_height_timer.timeout.connect(self._apply_window_minimum)
 
         # Callbacks are connected by the queue engine in later phases.
         self.render_handler: Callable[[], None] | None = None
@@ -92,9 +96,9 @@ class MainWindow(QMainWindow):
 
         self.setWindowTitle(APP_NAME)
         self.setObjectName("mainWindow")
-        self.setFixedWidth(420)
-        self.setMinimumHeight(520)
-        self.resize(420, 840)
+        self.setFixedWidth(S.WINDOW_WIDTH)
+        self.setMinimumHeight(S.WINDOW_MIN_HEIGHT)
+        self.resize(S.WINDOW_WIDTH, S.WINDOW_DEFAULT_HEIGHT)
         self.setAcceptDrops(True)
         self.setStyleSheet(stylesheet())
 
@@ -112,176 +116,199 @@ class MainWindow(QMainWindow):
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(0)
 
-        # Small brand strip.
+        # Blender-style editor header strip.
         header = QFrame()
         header.setObjectName("headerBar")
-        header.setFixedHeight(32)
+        header.setFixedHeight(S.HEADER_HEIGHT)
         header_layout = QHBoxLayout(header)
-        header_layout.setContentsMargins(12, 0, 12, 0)
-        header_layout.setSpacing(8)
-        brand_bar = QFrame()
-        brand_bar.setObjectName("brandBar")
-        brand_bar.setFixedSize(4, 14)
-        brand = QLabel("RENDER NIGHT MINI")
-        brand.setObjectName("brandTitle")
+        header_layout.setContentsMargins(S.BODY_MARGIN, 0, S.BODY_MARGIN, 0)
+        header_layout.setSpacing(S.SECTION_GAP)
+        self.header_title = QLabel(APP_NAME)
+        self.header_title.setObjectName("headerTitle")
         self.header_meta = QLabel("0 files")
         self.header_meta.setObjectName("headerMeta")
-        header_layout.addWidget(brand_bar)
-        header_layout.addWidget(brand)
+        self.header_meta.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        header_layout.addWidget(self.header_title)
         header_layout.addStretch(1)
         header_layout.addWidget(self.header_meta)
         outer.addWidget(header)
 
         body = QWidget()
+        body.setObjectName("body")
         outer.addWidget(body, 1)
         layout = QVBoxLayout(body)
-        layout.setContentsMargins(12, 9, 12, 10)
-        layout.setSpacing(7)
+        layout.setContentsMargins(S.BODY_MARGIN, S.BODY_MARGIN, S.BODY_MARGIN, S.BODY_MARGIN)
+        layout.setSpacing(S.SECTION_GAP)
+        self._sections: list[SectionPanel] = []
 
-        # 1. Blender path.
-        blender_panel = QFrame()
-        blender_panel.setObjectName("panel")
-        blender_layout = QVBoxLayout(blender_panel)
-        blender_layout.setContentsMargins(9, 6, 9, 7)
-        blender_layout.setSpacing(3)
-        blender_title = QLabel("BLENDER")
-        blender_title.setObjectName("sectionLabel")
+        # 1. Blender executable: right-aligned label + joined combo/Browse group.
+        self.blender_section = SectionPanel("Blender")
         blender_row = QHBoxLayout()
         blender_row.setContentsMargins(0, 0, 0, 0)
-        blender_row.setSpacing(6)
-        self.blender_combo = QComboBox()
+        blender_row.setSpacing(S.PROPERTY_GAP)
+        blender_row.setAlignment(Qt.AlignmentFlag.AlignVCenter)
+        self.blender_group = JoinedGroup()
+        self.blender_combo = ComboBox()
         self.blender_combo.setObjectName("blenderCombo")
         self.blender_combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.blender_combo.setMinimumWidth(60)
+        self.blender_combo.setFixedHeight(S.CONTROL_HEIGHT)
         self.blender_combo.setToolTip("Blender executable used for the queue")
         self.browse_blender_button = QPushButton("Browse")
         self.browse_blender_button.setObjectName("browseBlenderButton")
+        self.browse_blender_button.setIcon(icon("folder", size=S.ICON_SIZE))
+        self.browse_blender_button.setIconSize(QSize(S.ICON_SIZE, S.ICON_SIZE))
         self.browse_blender_button.setToolTip("Choose a Blender executable")
-        self.browse_blender_button.setFixedWidth(68)
-        blender_row.addWidget(self.blender_combo, 1)
-        blender_row.addWidget(self.browse_blender_button)
-        blender_layout.addWidget(blender_title)
-        blender_layout.addLayout(blender_row)
-        layout.addWidget(blender_panel)
+        self.browse_blender_button.setFixedWidth(S.BROWSE_BUTTON_WIDTH)
+        self.browse_blender_button.setFixedHeight(S.CONTROL_HEIGHT)
+        self.blender_group.add_widget(self.blender_combo, 1)
+        self.blender_group.add_widget(self.browse_blender_button)
+        blender_row.addWidget(property_label("Blender"))
+        blender_row.addWidget(self.blender_group, 1)
+        self.blender_section.body_layout.addLayout(blender_row)
+        layout.addWidget(self.blender_section)
+        self._sections.append(self.blender_section)
 
-        # 2. Add files.
+        # 2. Queue: compact add operator + Blender-style UIList.
+        self.queue_section = SectionPanel("Queue", expandable=True)
         self.add_files_button = QPushButton("Add .blend files")
         self.add_files_button.setObjectName("addFilesButton")
+        self.add_files_button.setIcon(icon("plus", size=S.ICON_SIZE))
+        self.add_files_button.setIconSize(QSize(S.ICON_SIZE, S.ICON_SIZE))
         self.add_files_button.setToolTip("Add one or more .blend files (Ctrl+O)")
-        self.add_files_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.add_files_button.setShortcut("Ctrl+O")
-        layout.addWidget(self.add_files_button)
-
-        # 3. File list.
+        self.add_files_button.setFixedHeight(S.CONTROL_HEIGHT)
+        self.add_files_button.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.queue_section.body_layout.addWidget(self.add_files_button)
         self.file_list = FileListWidget()
-        layout.addWidget(self.file_list, 1)
+        self.queue_section.body_layout.addWidget(self.file_list, 1)
+        layout.addWidget(self.queue_section, 1)
+        self._sections.append(self.queue_section)
 
-        # 4. Shutdown and sound.
-        options_panel = QFrame()
-        options_panel.setObjectName("panel")
-        options_layout = QHBoxLayout(options_panel)
-        options_layout.setContentsMargins(10, 6, 10, 6)
-        options_layout.setSpacing(14)
+        # 3. When Done: shutdown and sound checkboxes.
+        self.done_section = SectionPanel("When Done")
+        options_row = QHBoxLayout()
+        options_row.setContentsMargins(0, 0, 0, 0)
+        options_row.setSpacing(S.BODY_MARGIN)
+        options_row.setAlignment(Qt.AlignmentFlag.AlignVCenter)
         self.shutdown_check = QCheckBox("Shut down when done")
         self.shutdown_check.setObjectName("shutdownCheck")
         self.shutdown_check.setToolTip("Shut down the computer after the queue finishes")
         self.sound_check = QCheckBox("Sound")
         self.sound_check.setObjectName("soundCheck")
         self.sound_check.setToolTip("Play a short sound when a file finishes")
-        options_layout.addWidget(self.shutdown_check)
-        options_layout.addWidget(self.sound_check)
-        options_layout.addStretch(1)
-        layout.addWidget(options_panel)
+        options_row.addWidget(self.shutdown_check)
+        options_row.addWidget(self.sound_check)
+        options_row.addStretch(1)
+        self.done_section.body_layout.addLayout(options_row)
+        layout.addWidget(self.done_section)
+        self._sections.append(self.done_section)
 
-        # 5. Render / Pause / Stop, progress and current frame.
-        transport_panel = QFrame()
-        transport_panel.setObjectName("panel")
-        transport_layout = QVBoxLayout(transport_panel)
-        transport_layout.setContentsMargins(9, 8, 9, 8)
-        transport_layout.setSpacing(7)
-        buttons_row = QHBoxLayout()
-        buttons_row.setContentsMargins(0, 0, 0, 0)
-        buttons_row.setSpacing(6)
+        # 4. Render: joined Render/Pause/Stop group + progress row.
+        self.render_section = SectionPanel("Render")
+        self.transport_group = JoinedGroup()
         self.render_button = QPushButton("Render")
         self.render_button.setObjectName("renderButton")
+        self.render_button.setIcon(
+            icon(
+                "play",
+                color=theme.TEXT_BRIGHT,
+                disabled_color=theme.TEXT_DISABLED,
+                active_color=theme.TEXT_BRIGHT,
+                size=S.ICON_SIZE,
+            )
+        )
+        self.render_button.setIconSize(QSize(S.ICON_SIZE, S.ICON_SIZE))
         self.render_button.setToolTip("Render checked files (F5)")
         self.render_button.setShortcut("F5")
-        self.render_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.render_button.setFixedHeight(S.CONTROL_HEIGHT)
         self.render_button.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.pause_button = QPushButton("Pause")
         self.pause_button.setObjectName("pauseButton")
+        self.pause_button.setIcon(icon("pause", size=S.ICON_SIZE))
+        self.pause_button.setIconSize(QSize(S.ICON_SIZE, S.ICON_SIZE))
         self.pause_button.setToolTip("Kill the current render and keep finished frames")
-        self.pause_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.pause_button.setFixedWidth(84)
+        self.pause_button.setFixedWidth(S.PAUSE_BUTTON_WIDTH)
+        self.pause_button.setFixedHeight(S.CONTROL_HEIGHT)
         self.stop_button = QPushButton("Stop")
         self.stop_button.setObjectName("stopButton")
+        self.stop_button.setIcon(icon("stop", size=S.ICON_SIZE))
+        self.stop_button.setIconSize(QSize(S.ICON_SIZE, S.ICON_SIZE))
         self.stop_button.setToolTip("Stop the queue")
-        self.stop_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.stop_button.setFixedWidth(70)
-        buttons_row.addWidget(self.render_button, 1)
-        buttons_row.addWidget(self.pause_button)
-        buttons_row.addWidget(self.stop_button)
-        transport_layout.addLayout(buttons_row)
+        self.stop_button.setFixedWidth(S.STOP_BUTTON_WIDTH)
+        self.stop_button.setFixedHeight(S.CONTROL_HEIGHT)
+        self.transport_group.add_widget(self.render_button, 1)
+        self.transport_group.add_widget(self.pause_button)
+        self.transport_group.add_widget(self.stop_button)
+        self.render_section.body_layout.addWidget(self.transport_group)
 
         progress_row = QHBoxLayout()
         progress_row.setContentsMargins(0, 0, 0, 0)
-        progress_row.setSpacing(8)
+        progress_row.setSpacing(S.BODY_MARGIN)
+        progress_row.setAlignment(Qt.AlignmentFlag.AlignVCenter)
         self.progress_bar = QProgressBar()
         self.progress_bar.setObjectName("progressBar")
-        self.progress_bar.setRange(0, 1000)
+        self.progress_bar.setRange(0, S.PROGRESS_MAX)
         self.progress_bar.setValue(0)
         self.progress_bar.setTextVisible(False)
+        self.progress_bar.setFixedHeight(S.PROGRESS_HEIGHT)
         self.progress_bar.setToolTip("Queue progress")
         self.current_frame_label = QLabel("Frame: —")
         self.current_frame_label.setObjectName("currentFrameLabel")
         self.current_frame_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        self.current_frame_label.setMinimumWidth(86)
+        self.current_frame_label.setMinimumWidth(72)
+        self.current_frame_label.setFixedHeight(S.CONTROL_HEIGHT)
         progress_row.addWidget(self.progress_bar, 1)
         progress_row.addWidget(self.current_frame_label)
-        transport_layout.addLayout(progress_row)
-        layout.addWidget(transport_panel)
+        self.render_section.body_layout.addLayout(progress_row)
+        layout.addWidget(self.render_section)
+        self._sections.append(self.render_section)
 
-        # 6. Log, collapsed by default.
-        log_panel = QFrame()
-        log_panel.setObjectName("panel")
-        log_layout = QVBoxLayout(log_panel)
-        log_layout.setContentsMargins(8, 5, 8, 7)
-        log_layout.setSpacing(4)
-        self.log_toggle = QPushButton("▸  LOG")
-        self.log_toggle.setObjectName("logToggle")
-        self.log_toggle.setCheckable(True)
-        self.log_toggle.setChecked(False)
-        self.log_toggle.setFixedHeight(20)
+        # 5. Log: collapsible Blender panel, collapsed by default.
+        self.log_section = SectionPanel(
+            "Log",
+            header_object_name="logToggle",
+            body_margins=S.LOG_SECTION_MARGINS,
+        )
+        self.log_toggle = self.log_section.header_button
         self.log_toggle.setToolTip("Show or hide the log")
-        self.log_toggle.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.log_toggle.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.log_output = QTextEdit()
         self.log_output.setObjectName("logOutput")
         self.log_output.setReadOnly(True)
         self.log_output.setAcceptRichText(True)
-        self.log_output.setMinimumHeight(112)
-        self.log_output.setMaximumHeight(170)
+        self.log_output.setFixedHeight(S.LOG_HEIGHT)
         self.log_output.setVisible(False)
         self.log_output.setToolTip("Messages from Render Night Mini and Blender")
-        log_layout.addWidget(self.log_toggle)
-        log_layout.addWidget(self.log_output)
-        layout.addWidget(log_panel)
+        self.log_section.body_layout.addWidget(self.log_output)
+        layout.addWidget(self.log_section)
+        self._sections.append(self.log_section)
 
-        # 7. History dropdown.
-        self.history_combo = QComboBox()
+        # 6. History: property row with right-aligned label.
+        history_row = QHBoxLayout()
+        history_row.setContentsMargins(0, 0, 0, 0)
+        history_row.setSpacing(S.PROPERTY_GAP)
+        history_row.setAlignment(Qt.AlignmentFlag.AlignVCenter)
+        self.history_combo = ComboBox()
         self.history_combo.setObjectName("historyCombo")
+        self.history_combo.setFixedHeight(S.CONTROL_HEIGHT)
+        self.history_combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.history_combo.setToolTip("Load a saved queue without starting it")
-        layout.addWidget(self.history_combo)
+        history_row.addWidget(property_label("History"))
+        history_row.addWidget(self.history_combo, 1)
+        layout.addLayout(history_row)
 
         # Shutdown countdown overlay: covers this one window, never a new window.
         self.shutdown_overlay = QWidget(root)
         self.shutdown_overlay.setObjectName("shutdownOverlay")
         self.shutdown_overlay.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         overlay_layout = QVBoxLayout(self.shutdown_overlay)
-        overlay_layout.setContentsMargins(28, 30, 28, 30)
-        overlay_layout.setSpacing(14)
+        overlay_layout.setContentsMargins(S.OVERLAY_MARGIN, S.OVERLAY_MARGIN, S.OVERLAY_MARGIN, S.OVERLAY_MARGIN)
+        overlay_layout.setSpacing(S.OVERLAY_SPACING)
         overlay_layout.addStretch(1)
-        self.shutdown_title = QLabel("QUEUE FINISHED")
+        self.shutdown_icon = QLabel()
+        self.shutdown_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.shutdown_icon.setPixmap(icon_pixmap("alert", theme.WARNING, S.SHUTDOWN_ICON_SIZE))
+        self.shutdown_title = QLabel("Queue finished")
         self.shutdown_title.setObjectName("shutdownTitle")
         self.shutdown_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.shutdown_countdown_label = QLabel("Shutting down in 10 seconds")
@@ -294,14 +321,14 @@ class MainWindow(QMainWindow):
         self.shutdown_hint.setWordWrap(True)
         self.shutdown_cancel_button = QPushButton("Do not shut down")
         self.shutdown_cancel_button.setObjectName("shutdownCancelButton")
-        self.shutdown_cancel_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.shutdown_cancel_button.setMinimumHeight(58)
+        self.shutdown_cancel_button.setMinimumHeight(S.SHUTDOWN_BUTTON_HEIGHT)
         self.shutdown_cancel_button.setToolTip("Cancel the shutdown and keep the computer on")
         self.shutdown_cancel_button.clicked.connect(lambda _checked=False: self.cancel_shutdown_countdown())
+        overlay_layout.addWidget(self.shutdown_icon)
         overlay_layout.addWidget(self.shutdown_title)
         overlay_layout.addWidget(self.shutdown_countdown_label)
         overlay_layout.addWidget(self.shutdown_hint)
-        overlay_layout.addSpacing(10)
+        overlay_layout.addSpacing(S.BODY_MARGIN)
         overlay_layout.addWidget(self.shutdown_cancel_button)
         overlay_layout.addStretch(1)
         self.shutdown_overlay.hide()
@@ -320,8 +347,13 @@ class MainWindow(QMainWindow):
         self.stop_button.clicked.connect(self._on_stop_clicked)
         self.log_toggle.toggled.connect(self._set_log_expanded)
         self.history_combo.activated.connect(self._on_history_activated)
+        for section in self._sections:
+            section.toggled.connect(self._on_section_toggled)
 
         self._set_log_expanded(False)
+        self._apply_tab_order()
+        self._update_window_minimum()
+        self.blender_combo.setFocus(Qt.FocusReason.OtherFocusReason)
 
     # ------------------------------------------------------------- settings
     def _apply_saved_settings(self) -> None:
@@ -493,13 +525,13 @@ class MainWindow(QMainWindow):
             if not path or path in seen:
                 continue
             seen.add(path)
-            label = f"{version}  ·  {path}" if version else path
+            label = f"{version}   {path}" if version else path
             self.blender_combo.addItem(label, path)
             self.blender_combo.setItemData(self.blender_combo.count() - 1, path, Qt.ItemDataRole.ToolTipRole)
 
         # Keep a remembered custom/non-detected path as a selectable entry.
         if saved and saved not in seen:
-            self.blender_combo.insertItem(0, f"Custom  ·  {saved}", saved)
+            self.blender_combo.insertItem(0, f"Custom   {saved}", saved)
             self.blender_combo.setItemData(0, saved, Qt.ItemDataRole.ToolTipRole)
         if not self.blender_combo.count():
             self.blender_combo.addItem("No Blender found", None)
@@ -521,7 +553,7 @@ class MainWindow(QMainWindow):
         if existing < 0:
             if self.blender_combo.count() == 1 and self.blender_combo.itemData(0) is None:
                 self.blender_combo.clear()
-            self.blender_combo.insertItem(0, f"Custom  ·  {path}", path)
+            self.blender_combo.insertItem(0, f"Custom   {path}", path)
             self.blender_combo.setItemData(0, path, Qt.ItemDataRole.ToolTipRole)
             existing = 0
         if select:
@@ -565,6 +597,54 @@ class MainWindow(QMainWindow):
 
     def _on_queue_changed(self) -> None:
         self._refresh_controls()
+        self._apply_tab_order()
+        self._update_window_minimum()
+
+    def _on_section_toggled(self, _expanded: bool) -> None:
+        self._update_window_minimum()
+
+    def _apply_tab_order(self) -> None:
+        """Keep keyboard order in visual reading order, including rows."""
+
+        widgets: list[QWidget] = [
+            self.blender_section.header_button,
+            self.blender_combo,
+            self.browse_blender_button,
+            self.queue_section.header_button,
+            self.add_files_button,
+        ]
+        for row in self.file_list.rows:
+            widgets.extend(row.tab_widgets())
+        widgets.extend(
+            [
+                self.done_section.header_button,
+                self.shutdown_check,
+                self.sound_check,
+                self.render_section.header_button,
+                self.render_button,
+                self.pause_button,
+                self.stop_button,
+                self.log_toggle,
+                self.log_output,
+                self.history_combo,
+            ]
+        )
+        for first, second in zip(widgets, widgets[1:]):
+            QWidget.setTabOrder(first, second)
+
+    def _update_window_minimum(self) -> None:
+        """Grow the minimum height when an open panel needs the room."""
+
+        self._apply_window_minimum()
+        self._min_height_timer.start()
+
+    def _apply_window_minimum(self) -> None:
+        central = self.centralWidget()
+        if central is not None and central.layout() is not None:
+            central.layout().invalidate()
+            central.layout().activate()
+        hint = central.minimumSizeHint().height() if central is not None else self.minimumSizeHint().height()
+        self.setMinimumHeight(max(S.WINDOW_MIN_HEIGHT, int(hint)))
 
     def _update_header_meta(self) -> None:
         items = self.file_list.items()
@@ -647,45 +727,67 @@ class MainWindow(QMainWindow):
         self.set_progress(0, None)
 
     # ----------------------------------------------------------------- log
+    def _update_log_header(self) -> None:
+        expanded = self.log_toggle.isChecked()
+        if expanded:
+            self.log_toggle.setText("Log")
+        else:
+            count = f"  ({self._log_unseen})" if self._log_unseen else ""
+            self.log_toggle.setText(f"Log{count}")
+
     def _set_log_expanded(self, expanded: bool) -> None:
+        expanded = bool(expanded)
         self.log_toggle.blockSignals(True)
-        self.log_toggle.setChecked(bool(expanded))
+        self.log_toggle.setChecked(expanded)
         self.log_toggle.blockSignals(False)
-        self.log_output.setVisible(bool(expanded))
+        self.log_section.set_expanded(expanded)
+        self.log_output.setVisible(expanded)
         if expanded:
             self._log_unseen = 0
-            self.log_toggle.setText("▾  LOG")
             self.log_output.verticalScrollBar().setValue(self.log_output.verticalScrollBar().maximum())
-        else:
-            self.log_toggle.setText("▸  LOG" + (f"  ({self._log_unseen})" if self._log_unseen else ""))
+        self._update_log_header()
+        self._update_window_minimum()
 
     def append_log(self, message: str, level: str = "info") -> None:
         stamp = datetime.now().strftime("%H:%M:%S")
         color = LOG_COLORS.get(level, LOG_COLORS["info"])
         escaped = html.escape(str(message)).replace("\n", "<br>")
         self.log_output.append(
-            f'<span style="color:#7a7a7a">[{stamp}]</span> <span style="color:{color}">{escaped}</span>'
+            f'<span style="color:{LOG_TIMESTAMP}">[{stamp}]</span> <span style="color:{color}">{escaped}</span>'
         )
         if not self.log_toggle.isChecked():
             self._log_unseen += 1
-            self.log_toggle.setText(f"▸  LOG  ({self._log_unseen})")
+            self._update_log_header()
 
     def clear_log(self) -> None:
         self.log_output.clear()
 
     # ------------------------------------------------------------- history
+    @staticmethod
+    def _history_entry_label(entry: Any) -> str:
+        try:
+            stamp = datetime.fromisoformat(entry.created_at).strftime("%d %b %H:%M")
+        except ValueError:
+            stamp = str(entry.created_at)
+        count = len(entry.items)
+        noun = "file" if count == 1 else "files"
+        if entry.items:
+            first = entry.items[0].display_name
+            names = first if count == 1 else f"{first} +{count - 1}"
+        else:
+            names = "empty"
+        return f"{stamp}   {count} {noun}   {names}"
+
     def _refresh_history_combo(self) -> None:
         entries = self.store.history_entries()
         self._history_by_id = {entry.id: entry for entry in entries}
         self.history_combo.blockSignals(True)
         self.history_combo.clear()
-        self.history_combo.addItem("History  ·  select a saved queue", None)
+        self.history_combo.addItem("Load saved queue…" if entries else "No saved queues yet", None)
         for entry in entries:
-            self.history_combo.addItem(entry.label(), entry.id)
+            self.history_combo.addItem(self._history_entry_label(entry), entry.id)
             tip = "\n".join(item.display_name for item in entry.items) or "Empty queue"
             self.history_combo.setItemData(self.history_combo.count() - 1, tip, Qt.ItemDataRole.ToolTipRole)
-        if not entries:
-            self.history_combo.setItemText(0, "History  ·  no saved queues yet")
         self.history_combo.setCurrentIndex(0)
         self.history_combo.blockSignals(False)
         self._refresh_controls()

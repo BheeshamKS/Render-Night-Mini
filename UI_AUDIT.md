@@ -88,6 +88,19 @@ Audit of the Phase 6 UI before the Blender-panel overhaul. This audit changes no
 
 ## After the overhaul
 
-- All colours (Blender 5.3.1 theme: `#303030` editor, `#3d3d3d` panels, `#545454` controls, `#4772b3` active, `#ffaf29` selection, `#e6e6e6` text) and sizes live in `render_night_mini/ui/theme.py`.
-- Inter is bundled under `render_night_mini/resources/fonts/` with its OFL licence.
+- All colours (Blender 5.3.1 theme: `#303030` editor, `#3d3d3d` panels, `#545454` controls, `#4772b3` active, `#ffaf29` selection, `#e6e6e6` text) and sizes live in `render_night_mini/ui/theme.py`. Log colours and timestamp colour are in the same file.
+- Inter is bundled under `render_night_mini/resources/fonts/` with its OFL licence. Offscreen probe: `Inter 11` for the window, `Inter 10` for the log.
+- Icons come from one geometry set in `render_night_mini/ui/icons.py` (16 px grid, 1.5 px stroke). The static `check.svg` and `chevron-down.svg` files are removed.
 - The seven states are recaptured in `docs/ui/after/` and checked against `docs/ui/blender-reference-properties.png`.
+
+| Check | After result |
+| --- | --- |
+| Wheel changes values while scrolling | Pass: wheel events on unfocused `mode_combo` and `blender_combo` are rejected and the index stays. A focused combo still changes, as a Blender value control does. |
+| Clipping/jumping layouts on resize | Pass: with the log open the minimum height is 578 px and the window grows to 578 instead of overlapping (`file_list` bottom 244, `render_button` top 342; `log_output` bottom 536, `history_combo` top 548). After closing the log the minimum returns to 520 and a request for 520 shrinks the window back to 520. |
+| Long file names | Pass: middle elision and tooltips remain; an overridden folder path uses normal text colour, not link blue; Reset sits inside the joined folder group. |
+| Enabled/disabled button states | Pass: engine-driven states are unchanged. Controls are 22 px high (shutdown button 52 px, above the tested 50 px minimum). Enabled Render is blue; disabled controls use `#a8a8a8` on `#3d3d3d` (4.57:1) or `#282828` (6.20:1). Render is `#ffffff` on `#4772b3` (4.85:1). |
+| Focus rings | Pass: every focusable control has a themed `:focus` border. Offscreen captures showed the light ring on the blue Render button, the blue ring around a focused checkbox and the focus state on a frame field. |
+| Tab order | Pass (log closed): Blender header → Blender combo → Browse → Queue header → Add → each row (checkbox → remove → mode → frame fields → range remove → Add Range → Folder) → When Done header → shutdown/sound → Render header → Render → Log toggle → History, then wraps. The scroll area is no longer a tab stop, and focusing a row control selects its row. |
+| Frame fields | Pass: a press selects the whole value; a +30 px drag changes start `1 → 16` (4 px threshold, 2 px per frame); a click without drag selects the value for typing. |
+| Row hover, selection, state | Pass: hover row background is `#323232`; the selected row has a `#ffaf29` left bar and name; state icons moved before the name; row height is about 107–159 px depending on mode. |
+| Scaling at 100%, 125%, 150% | Pass: empty, ten-files and multi-range states captured at 420×840, 525×1050 and 630×1260 pixels with no clipping. Text and controls scale with the display factor. |
