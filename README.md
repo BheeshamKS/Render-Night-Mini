@@ -11,13 +11,15 @@ A small desktop app that renders a queue of `.blend` files through Blender's com
 - Per-file frame modes: **Default** (the file's range and step), **Single frame**, **Range** (with the file's step), and **Multiple ranges** (each with the file's step, in order).
 - Output folder: uses the `.blend` file's output path, or one folder chosen for that file only (the file-name prefix from the `.blend` is kept).
 - Existing output frames are overwritten; frames are never skipped. A failed file turns red with Blender's error in the Log, and the queue continues.
+- **Pause** kills Blender and its child processes immediately and cancels the frame in progress. **Resume** renders from the cancelled frame; finished frames are skipped. The paused queue is saved to disk, so it can be resumed after closing and reopening the app. **Stop** kills Blender and ends the queue.
+- While a queue runs or is paused, the file rows and Blender controls are locked; Resume and Stop stay available.
 - Blender is started with argument lists (no shell). When packaged, PyInstaller/AppImage library variables such as `LD_LIBRARY_PATH` are removed from Blender's environment.
 
 ## Limitations
 
 - No pre-flight checks, file validation or missing-asset warnings. Render Night Mini runs Blender and reports what Blender returns.
 - **Compositor File Output nodes keep their own paths.** The per-file output folder only redirects Blender's normal render output. Paths written by compositor File Output nodes are not changed.
-- Not all phases are finished yet: video output, pause/resume persistence, shutdown countdown, stay-awake and sound are still being built.
+- Not all phases are finished yet: video output, shutdown countdown, stay-awake and sound are still being built.
 
 ## Development
 

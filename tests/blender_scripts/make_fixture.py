@@ -18,6 +18,8 @@ def build(spec: dict) -> None:
     scene.render.resolution_x = int(width)
     scene.render.resolution_y = int(height)
     scene.render.resolution_percentage = 100
+    if "taa_samples" in spec and hasattr(scene, "eevee") and hasattr(scene.eevee, "taa_render_samples"):
+        scene.eevee.taa_render_samples = int(spec["taa_samples"])
     scene.render.fps = int(spec.get("fps", 24))
     scene.render.fps_base = 1.0
     scene.frame_start = int(spec.get("start", 1))
