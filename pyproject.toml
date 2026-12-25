@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "render-night-mini"
-version = "0.1.0a0"
+version = "0.1.0"
 description = "A small Blender queue renderer."
 requires-python = ">=3.11"
 dependencies = [

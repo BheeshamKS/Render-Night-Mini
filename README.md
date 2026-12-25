@@ -2,15 +2,15 @@
 
 A small desktop app that renders a queue of `.blend` files through Blender's command line. It does only that.
 
-> Status: alpha (`v0.1.0-alpha`). Builds are unsigned.
+> Status: stable release (`v0.1.0`). Builds are unsigned.
 
 ## Install
 
-Download the release asset for your system from the GitHub Releases page (pre-release **v0.1.0-alpha**). Blender is not bundled; install Blender first, or choose your Blender executable with **Browse**.
+Download the release asset for your system from the GitHub Releases page (release **v0.1.0**). Blender is not bundled; install Blender first, or choose your Blender executable with **Browse**.
 
-- **Linux (AppImage, primary):** download `RenderNightMini-v0.1.0-alpha-x86_64.AppImage`, make it executable (`chmod +x RenderNightMini-*.AppImage`), and run it. If your system has no AppImage FUSE support, run `./RenderNightMini-*.AppImage --appimage-extract-and-run`.
-- **Windows (portable exe):** download `RenderNightMini-v0.1.0-alpha-windows-x64-portable.exe` and run it. No installer is needed. Because the build is unsigned, Windows SmartScreen may warn you: choose **More info → Run anyway**.
-- **macOS (dmg):** download the `RenderNightMini-v0.1.0-alpha-macOS-*.dmg` build, open it, and drag **Render Night Mini.app** into **Applications**. Because the build is unsigned and not notarized, right-click the app and choose **Open** the first time (or allow it in **System Settings → Privacy & Security**).
+- **Linux (AppImage, primary):** download `RenderNightMini-v0.1.0-x86_64.AppImage`, make it executable (`chmod +x RenderNightMini-*.AppImage`), and run it. If your system has no AppImage FUSE support, run `./RenderNightMini-*.AppImage --appimage-extract-and-run`.
+- **Windows (portable exe):** download `RenderNightMini-v0.1.0-windows-x64-portable.exe` and run it. No installer is needed. Because the build is unsigned, Windows SmartScreen may warn you: choose **More info → Run anyway**.
+- **macOS (dmg):** download the `RenderNightMini-v0.1.0-macOS-*.dmg` build, open it, and drag **Render Night Mini.app** into **Applications**. Because the build is unsigned and not notarized, right-click the app and choose **Open** the first time (or allow it in **System Settings → Privacy & Security**).
 
 ## Current behavior
 
@@ -51,7 +51,7 @@ Packaging (PyInstaller plus platform tool):
 
 ```sh
 .venv/bin/python -m PyInstaller --noconfirm --clean packaging/render-night-mini.spec
-bash packaging/build_appimage.sh dist/RenderNightMini 0.1.0-alpha dist/RenderNightMini-0.1.0-alpha-x86_64.AppImage
+bash packaging/build_appimage.sh dist/RenderNightMini 0.1.0 dist/RenderNightMini-0.1.0-x86_64.AppImage
 ```
 
-The GitHub Actions workflow (`.github/workflows/build.yml`) runs the same build on Linux, Windows and macOS. A pushed tag such as `v0.1.0-alpha` attaches the `.AppImage`, portable `.exe` and `.dmg` to a pre-release after all three builds succeed.
+The GitHub Actions workflow (`.github/workflows/build.yml`) runs the same build on Linux, Windows and macOS. A pushed tag without a hyphen (such as `v0.1.0`) attaches the `.AppImage`, portable `.exe` and `.dmg` to a full release after all three builds succeed. Tags with a hyphen (such as `v0.2.0-alpha`) publish a pre-release instead.

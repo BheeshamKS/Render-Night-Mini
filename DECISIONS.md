@@ -74,3 +74,9 @@ Short notes on choices made where the build prompt leaves room. Newest at the bo
 - **Icons.** One geometry-only icon set (`icons.py`, 16 px grid, 1.5 px stroke) is rendered into themed `QIcon`/pixmaps at runtime. Static `check.svg` and `chevron-down.svg` were removed.
 - **Shutdown overlay.** Still covers the one window and keeps the 10-second countdown, callbacks and large button (52 px, at least the 50 px the tests require). Only its colours, icon, type and radius changed.
 - **Packaging.** `pyproject.toml` package data includes `resources/fonts/*`; the PyInstaller spec already copies the whole `resources` folder, so fonts are included in packaged builds.
+
+## Stable release — v0.1.0
+
+- **Version.** The version moves from `0.1.0a0` to `0.1.0` in `pyproject.toml` and `render_night_mini/__init__.py`. The macOS bundle version was already `0.1.0`. The first stable tag is `v0.1.0`; the old `v0.1.0-alpha` tag and pre-release stay in place.
+- **Workflow channel rule.** The release job is now "Publish release". A tag with a hyphen (for example `v0.2.0-alpha`) is still marked `--prerelease` with alpha notes. A tag without a hyphen (for example `v0.1.0`) creates a normal GitHub release, sets it as latest, and uses release notes without the alpha label.
+- **README.** Download links and asset names now point to `v0.1.0`, and the status line says stable release. Builds remain unsigned.
