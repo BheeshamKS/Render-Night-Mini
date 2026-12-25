@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import html
 import os
+import threading
 from collections.abc import Callable
 from datetime import datetime
 from typing import Any
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QObject, Qt, Signal
 from PySide6.QtGui import QDragEnterEvent, QDropEvent
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -22,15 +23,16 @@ from PySide6.QtWidgets import (
     QPushButton,
     QSizePolicy,
     QTextEdit,
-    QToolButton,
     QVBoxLayout,
     QWidget,
 )
 
-from .. import APP_NAME, __version__
+from .. import APP_NAME
+from ..blender_detect import detect_blenders
 from ..config import SettingsStore
+from ..engine import STATE_PAUSED, STATE_RUNNING, QueueEngine
 from ..models import RenderItem
-from .theme import ORANGE, BLUE_SOFT, GREEN, MUTED, RED, stylesheet
+from .theme import BLUE_SOFT, GREEN, MUTED, RED, stylesheet
 from .widgets import FileListWidget, blend_paths_from_mime, has_blend_urls
 
 LOG_COLORS = {
@@ -42,7 +44,8 @@ LOG_COLORS = {
     "error": RED,
 }
 
-SECTION_NAMES = {"blender": "Blender", "files": "Files", "options": "Options", "transport": "Transport"}
+class _BlenderScanBridge(QObject):
+    finished = Signal(list)
 
 
 class MainWindow(QMainWindow):
@@ -58,6 +61,11 @@ class MainWindow(QMainWindow):
         self._log_unseen = 0
         self._history_by_id: dict[str, Any] = {}
         self._last_add_dir = os.path.expanduser("~")
+        self.engine: QueueEngine | None = None
+        self._scan_bridge = _BlenderScanBridge(self)
+        self._scan_bridge.finished.connect(self._on_blender_scan_finished)
+        self._scan_started = False
+        self._scan_running = False
 
         # Callbacks are connected by the queue engine in later phases.
         self.render_handler: Callable[[], None] | None = None
@@ -268,9 +276,123 @@ class MainWindow(QMainWindow):
     def _apply_saved_settings(self) -> None:
         self.shutdown_check.setChecked(self.store.shutdown_when_done)
         self.sound_check.setChecked(self.store.sound)
-        self.set_blender_installations([])
         if self.store.blender_path:
             self.add_custom_blender(self.store.blender_path, select=True, persist=False)
+            self._refresh_controls()
+        else:
+            self.blender_combo.blockSignals(True)
+            self.blender_combo.addItem("Looking for Blender…", None)
+            self.blender_combo.setCurrentIndex(0)
+            self.blender_combo.blockSignals(False)
+
+    # ------------------------------------------------------- Blender scan
+    def start_blender_scan(self) -> None:
+        """Search for Blender installs in a worker thread so the UI stays live."""
+
+        if self._scan_started:
+            return
+        self._scan_started = True
+        self._scan_running = True
+        if not self.store.blender_path:
+            self.blender_combo.blockSignals(True)
+            self.blender_combo.clear()
+            self.blender_combo.addItem("Looking for Blender…", None)
+            self.blender_combo.blockSignals(False)
+            self._refresh_controls()
+        thread = threading.Thread(target=self._scan_worker, name="rnm-blender-scan", daemon=True)
+        thread.start()
+
+    def _scan_worker(self) -> None:
+        try:
+            installs = detect_blenders()
+        except Exception:
+            installs = []
+        self._scan_bridge.finished.emit(installs)
+
+    def _on_blender_scan_finished(self, installs: list[Any]) -> None:
+        self._scan_running = False
+        self.set_blender_installations(installs)
+        if installs:
+            self.append_log(f"Found {len(installs)} Blender install{'s' if len(installs) != 1 else ''}.", "muted")
+        else:
+            self.append_log("No Blender found automatically. Use Browse to choose the executable.", "warning")
+
+    # -------------------------------------------------------------- engine
+    def attach_engine(self, engine: QueueEngine) -> None:
+        """Connect the queue engine and restore a paused queue, if one exists."""
+
+        self.engine = engine
+        engine.log.connect(self.append_log)
+        engine.row_state_changed.connect(self._on_engine_row_state)
+        engine.progress_changed.connect(self._on_engine_progress)
+        engine.state_changed.connect(self._on_engine_state)
+        engine.history_changed.connect(self._refresh_history_combo)
+        engine.file_finished.connect(self._on_engine_file_finished)
+        engine.queue_finished.connect(self._on_engine_queue_finished)
+
+        self.render_handler = self._engine_render_clicked
+        self.pause_handler = engine.pause
+        self.stop_handler = engine.stop
+        self.close_handler = engine.shutdown_on_close
+
+        if engine.state == STATE_PAUSED:
+            items = engine.paused_items()
+            self.file_list.set_items(items)
+            for item_id, state, message in engine.paused_row_states():
+                row = self.file_list.row_for(item_id)
+                if row is not None:
+                    row.set_state(state, message or None)
+            fraction, frame = engine.paused_progress()
+            self.set_progress(fraction, frame)
+            self._running = True
+            self._paused = True
+            if engine.paused_blender_path:
+                self.add_custom_blender(engine.paused_blender_path, select=True, persist=True)
+            self._refresh_controls()
+            self.append_log("Paused queue restored. Press Resume to continue, or Stop.", "warning")
+        else:
+            self._running = False
+            self._paused = False
+            self._refresh_controls()
+
+    def _engine_render_clicked(self) -> None:
+        engine = self.engine
+        if engine is None:
+            return
+        if self._paused:
+            engine.resume(self.selected_blender_path())
+            return
+        items = [item.copy() for item in self.file_list.checked_items()]
+        if not items or any(item.validation_error() for item in items):
+            return
+        for row in self.file_list.rows:
+            row.set_state("")
+        self.set_progress(0, None)
+        engine.start(items, self.selected_blender_path())
+
+    def _on_engine_row_state(self, item_id: str, state: str, message: str) -> None:
+        row = self.file_list.row_for(item_id)
+        if row is not None:
+            row.set_state(state, message or None)
+
+    def _on_engine_progress(self, fraction: float, frame: object) -> None:
+        self.set_progress(float(fraction), frame if isinstance(frame, int) else None)
+
+    def _on_engine_state(self, state: str) -> None:
+        if state == STATE_RUNNING:
+            self.set_busy(True, False)
+        elif state == STATE_PAUSED:
+            self.set_busy(True, True)
+        else:
+            self.set_busy(False, False)
+
+    def _on_engine_file_finished(self, _item_id: str) -> None:
+        # Sound is connected in the sound phase.
+        pass
+
+    def _on_engine_queue_finished(self, _all_ok: bool) -> None:
+        # Shutdown countdown is connected in the finish phase.
+        pass
 
     def _on_shutdown_toggled(self, checked: bool) -> None:
         self.store.shutdown_when_done = bool(checked)
@@ -305,11 +427,12 @@ class MainWindow(QMainWindow):
             self.blender_combo.addItem(label, path)
             self.blender_combo.setItemData(self.blender_combo.count() - 1, path, Qt.ItemDataRole.ToolTipRole)
 
+        # Keep a remembered custom/non-detected path as a selectable entry.
+        if saved and saved not in seen:
+            self.blender_combo.insertItem(0, f"Custom  ·  {saved}", saved)
+            self.blender_combo.setItemData(0, saved, Qt.ItemDataRole.ToolTipRole)
         if not self.blender_combo.count():
-            if saved:
-                self.blender_combo.addItem(f"Custom  ·  {saved}", saved)
-            else:
-                self.blender_combo.addItem("No Blender found", None)
+            self.blender_combo.addItem("No Blender found", None)
 
         selected_index = self.blender_combo.findData(saved) if saved else 0
         if selected_index < 0:

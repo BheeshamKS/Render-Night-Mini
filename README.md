@@ -2,4 +2,30 @@
 
 A small desktop app that renders a queue of `.blend` files through Blender's command line. It does only that.
 
-> Status: in development (alpha). The README will grow with the rendering and packaging phases.
+> Status: in development (alpha). More phases are being added.
+
+## Current behavior
+
+- Finds Blender on `PATH` and in the usual install locations, reads each version with `--version`, lists them newest first, and remembers the chosen executable.
+- Renders checked files one at a time with `blender -b` through a helper script. It never uses `--factory-startup` and never saves the `.blend`.
+- Per-file frame modes: **Default** (the file's range and step), **Single frame**, **Range** (with the file's step), and **Multiple ranges** (each with the file's step, in order).
+- Output folder: uses the `.blend` file's output path, or one folder chosen for that file only (the file-name prefix from the `.blend` is kept).
+- Existing output frames are overwritten; frames are never skipped. A failed file turns red with Blender's error in the Log, and the queue continues.
+- Blender is started with argument lists (no shell). When packaged, PyInstaller/AppImage library variables such as `LD_LIBRARY_PATH` are removed from Blender's environment.
+
+## Limitations
+
+- No pre-flight checks, file validation or missing-asset warnings. Render Night Mini runs Blender and reports what Blender returns.
+- **Compositor File Output nodes keep their own paths.** The per-file output folder only redirects Blender's normal render output. Paths written by compositor File Output nodes are not changed.
+- Not all phases are finished yet: video output, pause/resume persistence, shutdown countdown, stay-awake and sound are still being built.
+
+## Development
+
+Requires Python 3.11+ and, for real rendering tests, Blender 4.x/5.x.
+
+```sh
+uv venv --python 3.12 .venv
+uv pip install --python .venv/bin/python PySide6-Essentials PyInstaller pytest pillow
+QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest
+QT_QPA_PLATFORM=offscreen .venv/bin/python -m render_night_mini
+```

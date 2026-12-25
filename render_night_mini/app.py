@@ -8,6 +8,7 @@ from PySide6.QtWidgets import QApplication
 
 from . import APP_NAME, __version__
 from .config import SettingsStore
+from .engine import QueueEngine
 from .ui.main_window import MainWindow
 from .ui.theme import stylesheet
 
@@ -32,5 +33,8 @@ def main(argv: list[str] | None = None) -> int:
     app = create_application(argv)
     store = SettingsStore()
     window = MainWindow(store)
+    engine = QueueEngine(store)
+    window.attach_engine(engine)
+    window.start_blender_scan()
     window.show()
     return app.exec()
