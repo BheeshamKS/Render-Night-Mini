@@ -189,6 +189,95 @@ def apply_intermediate(scene, intermediate: dict) -> None:
         image.exr_codec = intermediate.get("exr_codec", "ZIP")
 
 
+def _safe_value(getter, default=None):
+    try:
+        return getter()
+    except Exception:
+        return default
+
+
+def collect_encode_info(scene) -> dict:
+    """Original video/color settings the second Blender process needs."""
+
+    ff = scene.render.ffmpeg
+    view = scene.view_settings
+    width = int(scene.render.resolution_x)
+    height = int(scene.render.resolution_y)
+    percent = float(scene.render.resolution_percentage or 100)
+    whitepoint = _safe_value(lambda: [float(c) for c in view.white_balance_whitepoint], None)
+    return {
+        "format": str(ff.format),
+        "codec": str(ff.codec),
+        "constant_rate_factor": str(ff.constant_rate_factor),
+        "custom_constant_rate_factor": int(_safe_value(lambda: ff.custom_constant_rate_factor, 23)),
+        "ffmpeg_preset": str(ff.ffmpeg_preset),
+        "video_bitrate": int(_safe_value(lambda: ff.video_bitrate, 0)),
+        "minrate": int(_safe_value(lambda: ff.minrate, 0)),
+        "maxrate": int(_safe_value(lambda: ff.maxrate, 0)),
+        "muxrate": int(_safe_value(lambda: ff.muxrate, 0)),
+        "use_lossless_output": bool(_safe_value(lambda: ff.use_lossless_output, False)),
+        "audio_codec": str(ff.audio_codec),
+        "audio_bitrate": int(ff.audio_bitrate),
+        "audio_volume": float(_safe_value(lambda: ff.audio_volume, 1.0)),
+        "audio_mixrate": int(ff.audio_mixrate),
+        "audio_channels": str(ff.audio_channels),
+        "fps": int(scene.render.fps),
+        "fps_base": float(scene.render.fps_base or 1.0),
+        "res_x": max(1, int(round(width * percent / 100.0))),
+        "res_y": max(1, int(round(height * percent / 100.0))),
+        "display": str(scene.display_settings.display_device),
+        "view": {
+            "view_transform": str(view.view_transform),
+            "look": str(view.look),
+            "exposure": float(view.exposure),
+            "gamma": float(view.gamma),
+            "use_curve_mapping": bool(_safe_value(lambda: view.use_curve_mapping, False)),
+            "use_white_balance": bool(_safe_value(lambda: view.use_white_balance, False)),
+            "white_balance_temperature": float(_safe_value(lambda: view.white_balance_temperature, 6500.0)),
+            "white_balance_tint": float(_safe_value(lambda: view.white_balance_tint, 10.0)),
+            "white_balance_whitepoint": whitepoint if isinstance(whitepoint, list) and len(whitepoint) == 3 else None,
+        },
+    }
+
+
+def mix_segment_audio(scene, segment: dict, wav_path: str) -> None:
+    """Mix down the scene audio section matching this video segment.
+
+    Blender's mixdown ignores frame_step, so the range is the segment start
+    through ``start + count - 1``: the audio has the same start and the same
+    duration as the segment's video (count / FPS).
+    """
+
+    os.makedirs(os.path.dirname(wav_path) or ".", exist_ok=True)
+    if os.path.exists(wav_path):
+        os.remove(wav_path)
+    saved_start = scene.frame_start
+    saved_end = scene.frame_end
+    saved_step = scene.frame_step
+    saved_frame = scene.frame_current
+    try:
+        scene.frame_start = int(segment["start"])
+        scene.frame_end = int(segment["start"]) + int(segment["count"]) - 1
+        scene.frame_step = 1
+        result = bpy.ops.sound.mixdown(
+            filepath=wav_path,
+            container="WAV",
+            codec="PCM",
+            format="S16",
+            accuracy=1024,
+        )
+    finally:
+        scene.frame_start = saved_start
+        scene.frame_end = saved_end
+        scene.frame_step = saved_step
+        try:
+            scene.frame_set(saved_frame)
+        except Exception:
+            pass
+    if result != {"FINISHED"} or not os.path.isfile(wav_path) or os.path.getsize(wav_path) <= 0:
+        raise RuntimeError("Could not mix down scene audio (result {})".format(result))
+
+
 def video_extension(scene, path_hint: str) -> str:
     ext = os.path.splitext(path_hint)[1]
     if ext:
@@ -338,10 +427,13 @@ def main() -> None:
     if base.endswith(("/", "\\")):
         final_dir = base.rstrip("/\\") or base
 
+    encode_info = None
+    encode_audio_codec = str(scene.render.ffmpeg.audio_codec)
     if video:
         video_paths = video_output_paths(scene, base, segments)
         intermediate = choose_intermediate(scene, orig_depth)
         job_dir = make_job_dir(final_dir, job_id)
+        encode_info = collect_encode_info(scene)
         for index, (segment, paths) in enumerate(zip(segments, video_paths)):
             frame_dir = os.path.join(job_dir, "seg_{:03d}".format(index))
             os.makedirs(frame_dir, exist_ok=True)
@@ -350,6 +442,11 @@ def main() -> None:
             segment["partial_output"] = paths["partial_output"]
             segment["frame_dir"] = frame_dir
             segment["frame_ext"] = intermediate["ext"]
+            segment["audio_wav"] = (
+                os.path.join(job_dir, "seg_{:03d}.wav".format(index))
+                if encode_audio_codec != "NONE"
+                else None
+            )
         apply_intermediate(scene, intermediate)
     else:
         for segment, frames in zip(segments, expanded):
@@ -357,6 +454,7 @@ def main() -> None:
             segment["final_output"] = None
             segment["partial_output"] = None
             segment["frame_dir"] = None
+            segment["audio_wav"] = None
 
     plan = {
         "job_id": job_id,
@@ -371,8 +469,13 @@ def main() -> None:
         "job_dir": job_dir,
         "segments": segments,
         "completed": sorted([seg, idx] for seg, idx in completed),
+        "encode": encode_info,
     }
     emit("PLAN", plan)
+
+    if video and encode_info and encode_info.get("audio_codec") != "NONE":
+        for segment in segments:
+            mix_segment_audio(scene, segment, segment["audio_wav"])
 
     for seg_index, (segment, frames) in enumerate(zip(segments, expanded)):
         for frame_index, frame in enumerate(frames):

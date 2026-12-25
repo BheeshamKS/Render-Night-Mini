@@ -11,9 +11,9 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import threading
-import time
 import uuid
 from collections import deque
 from dataclasses import dataclass, field
@@ -27,10 +27,13 @@ from .blender_env import clean_env_for_blender
 from .config import PAUSED_FILE, SettingsStore, paused_state_path, read_json, write_json_atomic
 from .models import RenderItem
 from .planner import (
+    build_encode_invocation,
+    build_encode_spec,
     build_helper_invocation,
     build_helper_spec,
     expected_keys,
     helper_script_path,
+    intermediate_frame_path,
 )
 from .subprocess_utils import kill_process_tree, spawn_kwargs
 
@@ -48,6 +51,7 @@ class JobState:
     plan: dict | None = None
     status: str = "pending"  # pending, running, done, failed
     error: str | None = None
+    partials_ok: bool = False
 
     def to_paused_dict(self) -> dict[str, Any]:
         return {
@@ -57,6 +61,7 @@ class JobState:
             "plan": self.plan,
             "status": self.status if self.status in ("pending", "done", "failed") else "pending",
             "error": self.error,
+            "partials_ok": bool(self.partials_ok),
         }
 
     @classmethod
@@ -79,6 +84,7 @@ class JobState:
             plan=plan,
             status=status,
             error=(str(raw["error"]) if raw.get("error") else None),
+            partials_ok=bool(raw.get("partials_ok", False)),
         )
 
 
@@ -93,8 +99,8 @@ class QueueEngine(QObject):
     file_finished = Signal(str)  # item id; emitted after done or failed
     queue_finished = Signal(bool)  # all files succeeded (natural finish only)
 
-    # Flipped on when the video encoder exists (Phase 4).
-    video_supported = False
+    # Video outputs render intermediate frames, then a second Blender pass encodes them.
+    video_supported = True
 
     def __init__(self, store: SettingsStore, paused_path: str | os.PathLike[str] | None = None, parent=None):
         super().__init__(parent)
@@ -111,6 +117,7 @@ class QueueEngine(QObject):
         self._paused_frame: int | None = None
         self._last_fraction = 0.0
         self._closing = False
+        self._killed_pid: int | None = None
         self._load_paused()
 
     # ----------------------------------------------------------- properties
@@ -242,6 +249,7 @@ class QueueEngine(QObject):
         self._paused_frame = None
         self._closing = False
         self._last_fraction = 0.0
+        self._killed_pid = None
         self._state = STATE_RUNNING
         self.state_changed.emit(STATE_RUNNING)
         if resume:
@@ -257,6 +265,11 @@ class QueueEngine(QObject):
         if self._state != STATE_RUNNING:
             return False
         with self._lock:
+            if self._request_mode == "pause":
+                # Already pausing (for example while a partial video encodes).
+                return True
+            if self._request_mode == "stop":
+                return False
             self._request_mode = "pause"
         self._kill_active()
         return True
@@ -264,6 +277,18 @@ class QueueEngine(QObject):
     def stop(self) -> bool:
         if self._state == STATE_PAUSED:
             self._join_old_thread()
+            # A Pause already encoded partial videos. Stop removes the temporary
+            # frames only when those partial videos are confirmed on disk.
+            for job in self._jobs:
+                if job.status != "pending" or not self._is_video_plan(job.plan):
+                    continue
+                job_dir = self._job_dir(job)
+                if not job_dir or not os.path.isdir(job_dir):
+                    continue
+                if job.partials_ok:
+                    self._remove_job_dir(job)
+                else:
+                    self._log_temp_kept(job)
             self._clear_paused()
             self._jobs = []
             self._paused_frame = None
@@ -275,6 +300,9 @@ class QueueEngine(QObject):
         if self._state != STATE_RUNNING:
             return False
         with self._lock:
+            if self._request_mode == "stop":
+                # Stop is already ending the queue (possibly encoding partials).
+                return True
             self._request_mode = "stop"
         self._kill_active()
         return True
@@ -294,6 +322,8 @@ class QueueEngine(QObject):
     def _kill_active(self) -> None:
         with self._lock:
             proc = self._proc
+            if proc is not None:
+                self._killed_pid = proc.pid
         if proc is not None:
             kill_process_tree(proc)
 
@@ -323,10 +353,26 @@ class QueueEngine(QObject):
                 self._emit_progress(index, job, count, None)
 
                 result = self._run_job(job, index, count)
-                request = self._get_request()
+
+                if result == "done" and self._is_video_plan(job.plan):
+                    outcome = self._encode_full_video(job)
+                    if outcome == "stopped":
+                        job.status = "pending"
+                        job.error = None
+                        self.row_state_changed.emit(job.item.id, "", "")
+                        if not self._closing:
+                            self.log.emit("Stop requested. Encoding finished frames to a partial video…", "muted")
+                            self._stop_video_cleanup(job)
+                        self._worker_stopped(jobs, job)
+                        return
+                    if outcome == "paused":
+                        result = "paused"
+                    else:
+                        result = "failed" if outcome == "failed" else "done"
 
                 if result == "done":
                     job.status = "done"
+                    job.partials_ok = False
                     self.row_state_changed.emit(job.item.id, "done", "")
                     self.log.emit(f"Finished: {job.item.display_name}", "success")
                     self._last_fraction = min(1.0, (index + 1) / count)
@@ -334,22 +380,42 @@ class QueueEngine(QObject):
                     self.file_finished.emit(job.item.id)
                 elif result == "failed":
                     job.status = "failed"
+                    job.partials_ok = False
                     message = job.error or "Unknown error"
                     self.row_state_changed.emit(job.item.id, "failed", message)
                     self.log.emit(f"Failed: {job.item.display_name}: {message}", "error")
+                    if self._is_video_plan(job.plan):
+                        self._log_temp_kept(job)
                     self._last_fraction = min(1.0, (index + 1) / count)
                     self.progress_changed.emit(self._last_fraction, None)
                     self.file_finished.emit(job.item.id)
                 elif result == "paused":
                     job.status = "pending"
                     job.error = None
+                    job.partials_ok = False
                     self.row_state_changed.emit(job.item.id, "", "")
+                    if self._is_video_plan(job.plan) and self._job_dir(job):
+                        partials = self._encode_partials(job, for_stop=False)
+                        job.partials_ok = partials[1]
+                        if self._get_request() == "stop":
+                            job.status = "pending"
+                            self.row_state_changed.emit(job.item.id, "", "")
+                            if not self._closing:
+                                self._stop_video_cleanup(job, partials)
+                            self._worker_stopped(jobs, job)
+                            return
+                        if not partials[1]:
+                            self._log_temp_kept(job)
                     self._worker_paused(jobs, self._current_frame)
                     return
                 elif result == "stopped":
                     job.status = "pending"
                     job.error = None
+                    job.partials_ok = False
                     self.row_state_changed.emit(job.item.id, "", "")
+                    if self._is_video_plan(job.plan) and self._job_dir(job) and not self._closing:
+                        self.log.emit("Stop requested. Encoding finished frames to a partial video…", "muted")
+                        self._stop_video_cleanup(job)
                     self._worker_stopped(jobs, job)
                     return
 
@@ -360,6 +426,260 @@ class QueueEngine(QObject):
         except Exception as exc:  # never leave the UI stuck in "running"
             self.log.emit(f"Internal error in render worker: {exc}", "error")
             self._worker_stopped(jobs, None)
+
+    # -------------------------------------------------------------- video
+    @staticmethod
+    def _is_video_plan(plan: dict | None) -> bool:
+        return isinstance(plan, dict) and bool(plan.get("video"))
+
+    @staticmethod
+    def _job_dir(job: JobState) -> str | None:
+        plan = job.plan if isinstance(job.plan, dict) else None
+        if not plan or not plan.get("video"):
+            return None
+        job_dir = plan.get("job_dir")
+        return str(job_dir) if isinstance(job_dir, str) and job_dir else None
+
+    def _encode_full_video(self, job: JobState) -> str:
+        """Encode every range's complete video. Returns done, failed or stopped."""
+
+        plan = job.plan or {}
+        segments = plan.get("segments") or []
+        if not segments:
+            job.error = "The render plan has no video segments."
+            return "failed"
+        for segment in segments:
+            if self._get_request() == "stop":
+                return "stopped"
+            try:
+                seg_index = int(segment.get("index", 0))
+                count = int(segment.get("count", 0))
+            except (TypeError, ValueError):
+                job.error = "The render plan has an invalid video segment."
+                return "failed"
+            indices = [i for i in range(count) if (seg_index, i) in job.completed]
+            if count <= 0 or len(indices) != count:
+                job.error = "Not all frames are confirmed for video encoding."
+                return "failed"
+            target = segment.get("final_output") or segment.get("output_path")
+            if not target:
+                job.error = "The render plan has no video output path."
+                return "failed"
+            target = str(target)
+            frames = [intermediate_frame_path(segment, i) for i in indices]
+            basename = os.path.basename(target)
+            self.log.emit(
+                "Encoding video: {} ({} frame{})".format(basename, count, "" if count == 1 else "s"),
+                "command",
+            )
+            status, message = self._run_encode(job, segment, frames, target, full=True)
+            if status == "stopped":
+                return "stopped"
+            if status == "paused":
+                return "paused"
+            if status != "ok":
+                job.error = f"Video encode failed for {basename}: {message or 'unknown error'}"
+                return "failed"
+            self.log.emit(f"Video written: {target}", "success")
+
+        # All complete videos are confirmed. Only now remove partials and frames.
+        for segment in segments:
+            self._remove_partial_video(segment.get("partial_output"))
+        self._remove_job_dir(job)
+        return "done"
+
+    def _encode_partials(self, job: JobState, for_stop: bool) -> tuple[bool, bool]:
+        """Encode confirmed frames to each range's _partial video.
+
+        Returns (any segment had confirmed frames, all partial encodes succeeded).
+        """
+
+        plan = job.plan or {}
+        segments = plan.get("segments") or []
+        any_frames = False
+        all_ok = True
+        for segment in segments:
+            try:
+                seg_index = int(segment.get("index", 0))
+                count = int(segment.get("count", 0))
+            except (TypeError, ValueError):
+                all_ok = False
+                continue
+            indices = [i for i in range(count) if (seg_index, i) in job.completed]
+            if not indices:
+                continue
+            any_frames = True
+            target = segment.get("partial_output")
+            basename = os.path.basename(str(target)) if target else "partial video"
+            if not target:
+                all_ok = False
+                self.log.emit(f"Partial video encode failed for {basename}: no partial path in the render plan.", "error")
+                continue
+            target = str(target)
+            frames = [intermediate_frame_path(segment, i) for i in indices]
+            self.log.emit(
+                "Encoding partial video: {} ({} of {} frame{})".format(
+                    basename, len(indices), count, "" if count == 1 else "s"
+                ),
+                "command",
+            )
+            status, message = self._run_encode(job, segment, frames, target, full=False)
+            if status == "ok":
+                self.log.emit(f"Partial video written: {target}", "success")
+                continue
+            all_ok = False
+            if status == "stopped":
+                self.log.emit(f"Partial video encode was stopped: {basename}", "error")
+                break
+            self.log.emit(f"Partial video encode failed for {basename}: {message or 'unknown error'}", "error")
+        return any_frames, all_ok
+
+    def _stop_video_cleanup(self, job: JobState, partials: tuple[bool, bool] | None = None) -> None:
+        if partials is None:
+            partials = self._encode_partials(job, for_stop=True)
+        _any_frames, all_ok = partials
+        if all_ok:
+            self._remove_job_dir(job)
+        else:
+            self._log_temp_kept(job)
+
+    def _run_encode(
+        self,
+        job: JobState,
+        segment: dict,
+        frames: list[str],
+        target: str,
+        full: bool,
+    ) -> tuple[str, str | None]:
+        """Run one encoder process. Returns (ok|failed|stopped, error message)."""
+
+        if self._closing:
+            return "stopped", None
+        for path in frames:
+            if not os.path.isfile(path) or os.path.getsize(path) <= 0:
+                return "failed", f"Intermediate frame is missing: {path}"
+        plan = job.plan or {}
+        spec = build_encode_spec(plan, segment, frames, target)
+        audio_wav = spec.get("audio")
+        if str(spec.get("audio_codec") or "NONE") != "NONE":
+            if not audio_wav or not os.path.isfile(str(audio_wav)) or os.path.getsize(str(audio_wav)) <= 0:
+                return "failed", f"Mixed-down audio file is missing: {audio_wav or '(none)'}"
+        argv = build_encode_invocation(self._active_blender_path or "blender", spec)
+        try:
+            os.makedirs(os.path.dirname(target) or ".", exist_ok=True)
+            if os.path.exists(target):
+                os.remove(target)
+        except OSError as exc:
+            return "failed", f"Cannot overwrite video {target}: {exc}"
+        try:
+            proc = subprocess.Popen(argv, env=clean_env_for_blender(), **spawn_kwargs())
+        except OSError as exc:
+            return "failed", f"Could not start Blender encoder: {exc}"
+        kill_now = False
+        with self._lock:
+            self._proc = proc
+            if full and self._request_mode == "stop":
+                self._killed_pid = proc.pid
+                kill_now = True
+        if kill_now:
+            kill_process_tree(proc)
+
+        tail: deque[str] = deque(maxlen=100)
+        error_line: str | None = None
+        encoded_path: object = None
+        encoded_seen = False
+        try:
+            assert proc.stdout is not None
+            for raw in proc.stdout:
+                clean = raw.rstrip("\r\n").rsplit("\r", 1)[-1].strip()
+                if not clean:
+                    continue
+                if clean.startswith("RNM_"):
+                    marker, _, rest = clean.partition(" ")
+                    try:
+                        payload = json.loads(rest) if rest else {}
+                    except ValueError:
+                        tail.append(clean)
+                        continue
+                    if marker == "RNM_ENCODED":
+                        encoded_seen = True
+                        encoded_path = payload.get("path")
+                    elif marker == "RNM_ERROR":
+                        error_line = str(payload.get("message") or error_line or "Video encoding failed")
+                        tail.append(clean)
+                    continue
+                tail.append(clean)
+            returncode = proc.wait()
+        finally:
+            with self._lock:
+                if self._proc is proc:
+                    self._proc = None
+                killed = self._killed_pid == proc.pid
+            try:
+                if proc.stdout is not None:
+                    proc.stdout.close()
+            except Exception:
+                pass
+
+        output_ok = (
+            encoded_seen
+            and returncode == 0
+            and os.path.isfile(target)
+            and os.path.getsize(target) > 0
+        )
+        if output_ok:
+            if encoded_path and os.path.abspath(str(encoded_path)) != os.path.abspath(target):
+                return "failed", f"Encoder reported an unexpected path: {encoded_path}"
+            return "ok", None
+        # A failed or interrupted Blender encode may leave a small broken file.
+        # Remove it so it can never be mistaken for a finished video.
+        try:
+            if os.path.exists(target):
+                os.remove(target)
+        except OSError:
+            pass
+        if killed and self._get_request() == "stop":
+            return "stopped", None
+        if killed and self._get_request() == "pause":
+            return "paused", None
+        self._log_failure_tail(tail)
+        if returncode == 0 and not encoded_seen:
+            return "failed", error_line or "Blender encoder finished without reporting the video."
+        if returncode == 0 and encoded_seen:
+            return "failed", error_line or f"Blender encoder did not leave a usable video at: {target}"
+        return "failed", error_line or self._message_from_tail(tail, returncode)
+
+    def _remove_partial_video(self, path: object) -> None:
+        if not isinstance(path, str) or not path:
+            return
+        try:
+            if os.path.exists(path):
+                os.remove(path)
+                self.log.emit(f"Removed partial video: {path}", "muted")
+        except OSError as exc:
+            self.log.emit(f"Could not remove partial video {path}: {exc}", "warning")
+
+    def _remove_job_dir(self, job: JobState) -> None:
+        job_dir = self._job_dir(job)
+        if not job_dir:
+            return
+        norm = os.path.normpath(job_dir)
+        if not os.path.basename(norm).startswith(".rnm-"):
+            self.log.emit(f"Temporary frames kept at: {norm}", "warning")
+            return
+        if not os.path.isdir(norm) or os.path.islink(norm):
+            return
+        try:
+            shutil.rmtree(norm)
+            self.log.emit(f"Removed temporary frames: {norm}", "muted")
+        except OSError as exc:
+            self.log.emit(f"Could not remove temporary frames at {norm}: {exc}", "warning")
+            self.log.emit(f"Temporary frames kept at: {norm}", "warning")
+
+    def _log_temp_kept(self, job: JobState) -> None:
+        job_dir = self._job_dir(job)
+        if job_dir and os.path.isdir(job_dir):
+            self.log.emit(f"Temporary frames kept at: {job_dir}", "warning")
 
     def _worker_paused(self, jobs: list[JobState], frame: int | None) -> None:
         for job in jobs:
@@ -428,6 +748,10 @@ class QueueEngine(QObject):
             f"{job.item.display_name}: {total} frame{'s' if total != 1 else ''}, {kind} output.",
             "info",
         )
+        intermediate = plan.get("intermediate")
+        if plan.get("video") and isinstance(intermediate, dict):
+            label = "16-bit float OpenEXR" if intermediate.get("format") == "OPEN_EXR" else "16-bit PNG"
+            self.log.emit(f"  Intermediate frames: {label}", "muted")
         single = len(segments) == 1
         for position, segment in enumerate(segments, start=1):
             label = "Range" if single else f"Range {position}/{len(segments)}"
@@ -445,6 +769,7 @@ class QueueEngine(QObject):
             )
 
     def _run_job(self, job: JobState, index: int, count: int) -> str:
+        # Runs the helper in Blender for one file.
         try:
             spec = build_helper_spec(job.item, job.job_id, job.completed)
         except ValueError as exc:
@@ -464,11 +789,17 @@ class QueueEngine(QObject):
             job.error = f"Could not start Blender: {exc}"
             return "failed"
 
+        kill_now = False
         with self._lock:
             self._proc = proc
+            if self._request_mode == "stop":
+                # Stop/close raced with process start: kill it immediately.
+                self._killed_pid = proc.pid
+                kill_now = True
+        if kill_now:
+            kill_process_tree(proc)
         tail: deque[str] = deque(maxlen=80)
         error_line: str | None = None
-        video_unsupported = False
         try:
             assert proc.stdout is not None
             for raw in proc.stdout:
@@ -485,10 +816,6 @@ class QueueEngine(QObject):
                     if marker == "RNM_PLAN":
                         job.plan = payload
                         self._log_plan(job, payload)
-                        if payload.get("video") and not self.video_supported:
-                            video_unsupported = True
-                            job.error = "Video output is not available in this build."
-                            self._kill_active()
                         self._emit_progress(index, job, count, None)
                     elif marker == "RNM_FRAME_START":
                         frame = payload.get("frame")
@@ -525,9 +852,6 @@ class QueueEngine(QObject):
 
         if request == "stop":
             return "stopped"
-        if video_unsupported:
-            self._log_failure_tail(tail)
-            return "failed"
         if returncode == 0 and complete:
             return "done"
         if request == "pause":

@@ -73,6 +73,78 @@ def build_helper_invocation(
     ]
 
 
+def build_encode_invocation(
+    blender_path: str,
+    spec: dict,
+    encode_script: str | os.PathLike[str] | None = None,
+) -> list[str]:
+    """Blender argument list for the second (encode) pass.
+
+    No user .blend is opened: the encoder creates a new empty scene from its
+    spec. The script comes before the render work it performs.
+    """
+
+    script = encode_script if encode_script is not None else encode_script_path()
+    return [
+        str(blender_path),
+        "-b",
+        "--python-exit-code",
+        "1",
+        "--python",
+        str(script),
+        "--",
+        json.dumps(spec, separators=(",", ":"), ensure_ascii=False),
+    ]
+
+
+def intermediate_frame_path(segment: dict, frame_index: int) -> str:
+    """Path of one intermediate frame (frame_index is 0-based)."""
+
+    frame_dir = str(segment.get("frame_dir") or "")
+    ext = str(segment.get("frame_ext") or ".png")
+    return os.path.join(frame_dir, "frame_{:06d}{}".format(int(frame_index) + 1, ext))
+
+
+def build_encode_spec(plan: dict, segment: dict, frames: list[str], output_path: str) -> dict:
+    """Spec for one encoder run using the original file's video settings."""
+
+    enc = plan.get("encode") or {}
+    intermediate = plan.get("intermediate") or {}
+    linear = bool(intermediate.get("linear"))
+    audio_codec = str(enc.get("audio_codec") or "NONE")
+    audio_wav = segment.get("audio_wav") if audio_codec != "NONE" else None
+    return {
+        "job_id": plan.get("job_id"),
+        "output": output_path,
+        "frames": [str(frame) for frame in frames],
+        "frame_count": len(frames),
+        "fps": int(enc.get("fps") or 24),
+        "fps_base": float(enc.get("fps_base") or 1.0),
+        "res_x": int(enc.get("res_x") or 1920),
+        "res_y": int(enc.get("res_y") or 1080),
+        "linear": linear,
+        "display": enc.get("display") if linear else "sRGB",
+        "view": enc.get("view") or {},
+        "strip_colorspace": "Linear Rec.709" if linear else "sRGB",
+        "container": enc.get("format") or enc.get("container") or "MPEG4",
+        "codec": enc.get("codec") or "H264",
+        "constant_rate_factor": enc.get("constant_rate_factor") or "HIGH",
+        "custom_constant_rate_factor": int(enc.get("custom_constant_rate_factor", 23)),
+        "preset": enc.get("ffmpeg_preset") or "GOOD",
+        "video_bitrate": int(enc.get("video_bitrate", 0)),
+        "minrate": int(enc.get("minrate", 0)),
+        "maxrate": int(enc.get("maxrate", 0)),
+        "muxrate": int(enc.get("muxrate", 0)),
+        "use_lossless_output": bool(enc.get("use_lossless_output", False)),
+        "audio_codec": audio_codec if audio_wav else "NONE",
+        "audio": audio_wav,
+        "audio_bitrate": int(enc.get("audio_bitrate") or 128),
+        "audio_mixrate": int(enc.get("audio_mixrate") or 48000),
+        "audio_channels": str(enc.get("audio_channels") or "STEREO"),
+        "audio_volume": float(enc.get("audio_volume", 1.0)),
+    }
+
+
 def expected_keys(plan: dict | None) -> set[tuple[int, int]]:
     """All (segment, frame index) pairs this plan must produce."""
 
