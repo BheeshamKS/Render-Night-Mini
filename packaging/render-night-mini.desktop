@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Render Night Mini
+Comment=Render a queue of Blender files
+Exec=render-night-mini
+Icon=render-night-mini
+Terminal=false
+Categories=Graphics;3DGraphics;

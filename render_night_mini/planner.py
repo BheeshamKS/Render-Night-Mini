@@ -6,15 +6,16 @@ import json
 import os
 from pathlib import Path
 
+from . import package_dir
 from .models import RenderItem, parse_frame
 
 
 def helper_script_path() -> Path:
-    return Path(__file__).resolve().parent / "blender_scripts" / "render_helper.py"
+    return package_dir() / "blender_scripts" / "render_helper.py"
 
 
 def encode_script_path() -> Path:
-    return Path(__file__).resolve().parent / "blender_scripts" / "encode_video.py"
+    return package_dir() / "blender_scripts" / "encode_video.py"
 
 
 def build_helper_spec(item: RenderItem, job_id: str, completed: set[tuple[int, int]]) -> dict:

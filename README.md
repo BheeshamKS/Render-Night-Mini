@@ -2,7 +2,15 @@
 
 A small desktop app that renders a queue of `.blend` files through Blender's command line. It does only that.
 
-> Status: in development (alpha). More phases are being added.
+> Status: alpha (`v0.1.0-alpha`). Builds are unsigned.
+
+## Install
+
+Download the release asset for your system from the GitHub Releases page (pre-release **v0.1.0-alpha**). Blender is not bundled; install Blender first, or choose your Blender executable with **Browse**.
+
+- **Linux (AppImage, primary):** download `RenderNightMini-v0.1.0-alpha-x86_64.AppImage`, make it executable (`chmod +x RenderNightMini-*.AppImage`), and run it. If your system has no AppImage FUSE support, run `./RenderNightMini-*.AppImage --appimage-extract-and-run`.
+- **Windows (portable exe):** download `RenderNightMini-v0.1.0-alpha-windows-x64-portable.exe` and run it. No installer is needed. Because the build is unsigned, Windows SmartScreen may warn you: choose **More info → Run anyway**.
+- **macOS (dmg):** download the `RenderNightMini-v0.1.0-alpha-macOS-*.dmg` build, open it, and drag **Render Night Mini.app** into **Applications**. Because the build is unsigned and not notarized, right-click the app and choose **Open** the first time (or allow it in **System Settings → Privacy & Security**).
 
 ## Current behavior
 
@@ -24,7 +32,8 @@ A small desktop app that renders a queue of `.blend` files through Blender's com
 
 - No pre-flight checks, file validation or missing-asset warnings. Render Night Mini runs Blender and reports what Blender returns.
 - **Compositor File Output nodes keep their own paths.** The per-file output folder only redirects Blender's normal render output. Paths written by compositor File Output nodes are not changed.
-- Packaging and release builds are still being built.
+- **Unsigned builds.** Release builds are not code-signed or notarized (SmartScreen on Windows, Gatekeeper on macOS). Linux AppImage builds use the system graphics libraries.
+- Blender is not bundled. Render Night Mini calls the Blender you install.
 - Video encoding needs Blender's FFmpeg support. Unsupported codec/container combinations fail like any Blender error, and the temporary frames are kept so the frames are not lost.
 
 ## Development
@@ -37,3 +46,12 @@ uv pip install --python .venv/bin/python PySide6-Essentials PyInstaller pytest p
 QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest
 QT_QPA_PLATFORM=offscreen .venv/bin/python -m render_night_mini
 ```
+
+Packaging (PyInstaller plus platform tool):
+
+```sh
+.venv/bin/python -m PyInstaller --noconfirm --clean packaging/render-night-mini.spec
+bash packaging/build_appimage.sh dist/RenderNightMini 0.1.0-alpha dist/RenderNightMini-0.1.0-alpha-x86_64.AppImage
+```
+
+The GitHub Actions workflow (`.github/workflows/build.yml`) runs the same build on Linux, Windows and macOS. A pushed tag such as `v0.1.0-alpha` attaches the `.AppImage`, portable `.exe` and `.dmg` to a pre-release after all three builds succeed.

@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from pathlib import Path
 
-RESOURCE_DIR = Path(__file__).resolve().parent.parent / "resources"
+from .. import package_dir
+
+RESOURCE_DIR = package_dir() / "resources"
 
 BG = "#1e1e1e"
 PANEL = "#282828"

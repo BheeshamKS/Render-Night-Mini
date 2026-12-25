@@ -14,13 +14,15 @@ import sys
 import threading
 from pathlib import Path
 
+from . import package_dir
+
 DISABLE_ENV = "RNM_DISABLE_SOUND"
 _players: list[subprocess.Popen] = []
 _players_lock = threading.Lock()
 
 
 def sound_asset_path() -> Path:
-    return Path(__file__).resolve().parent / "resources" / "todung.wav"
+    return package_dir() / "resources" / "todung.wav"
 
 
 def is_sound_disabled() -> bool:

@@ -1,0 +1,132 @@
+name: Build and release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  RNM_VERSION: ${{ github.ref_type == 'tag' && github.ref_name || 'dev' }}
+
+jobs:
+  build-linux:
+    name: Linux AppImage
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install build tools
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "PySide6-Essentials>=6.7,<7" "PyInstaller>=6.10,<7"
+
+      - name: Build executable
+        run: python -m PyInstaller --noconfirm --clean packaging/render-night-mini.spec
+
+      - name: Build AppImage
+        run: |
+          bash packaging/build_appimage.sh dist/RenderNightMini "${RNM_VERSION}" "dist/RenderNightMini-${RNM_VERSION}-x86_64.AppImage"
+          chmod +x "dist/RenderNightMini-${RNM_VERSION}-x86_64.AppImage"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-appimage
+          path: dist/RenderNightMini-*-x86_64.AppImage
+          if-no-files-found: error
+
+  build-windows:
+    name: Windows portable exe
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install build tools
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "PySide6-Essentials>=6.7,<7" "PyInstaller>=6.10,<7"
+
+      - name: Build executable
+        run: python -m PyInstaller --noconfirm --clean packaging/render-night-mini.spec
+
+      - name: Name portable exe
+        shell: pwsh
+        run: |
+          $out = "dist\RenderNightMini-$($env:RNM_VERSION)-windows-x64-portable.exe"
+          Copy-Item "dist\RenderNightMini.exe" $out
+          Get-Item $out | Select-Object Name, Length
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-portable
+          path: dist/RenderNightMini-*-windows-x64-portable.exe
+          if-no-files-found: error
+
+  build-macos:
+    name: macOS dmg
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install build tools
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "PySide6-Essentials>=6.7,<7" "PyInstaller>=6.10,<7"
+
+      - name: Build icon
+        run: bash packaging/build_macos_icns.sh packaging/icon.png packaging/icon.icns
+
+      - name: Build app bundle
+        run: python -m PyInstaller --noconfirm --clean packaging/render-night-mini.spec
+
+      - name: Build dmg
+        run: |
+          ARCH="$(uname -m)"
+          bash packaging/build_macos_dmg.sh "dist/Render Night Mini.app" "${RNM_VERSION}" "dist/RenderNightMini-${RNM_VERSION}-macOS-${ARCH}.dmg"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-dmg
+          path: dist/RenderNightMini-*-macOS-*.dmg
+          if-no-files-found: error
+
+  release:
+    name: Publish alpha pre-release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-linux, build-windows, build-macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: List release assets
+        run: ls -lh release-assets
+
+      - name: Create pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" release-assets/* \
+            --prerelease \
+            --title "Render Night Mini ${GITHUB_REF_NAME}" \
+            --notes "Alpha pre-release. Unsigned builds for Linux (AppImage), Windows (portable exe) and macOS (dmg)."
