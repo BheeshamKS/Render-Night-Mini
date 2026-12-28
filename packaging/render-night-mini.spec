@@ -9,18 +9,29 @@ under ``render_night_mini/`` so ``package_dir()`` finds them in ``_MEIPASS``.
 import sys
 from pathlib import Path
 
+from PyInstaller.utils.hooks import collect_data_files
+
 project = Path(SPECPATH).parent
 datas = [
     (str(project / "render_night_mini" / "resources"), "render_night_mini/resources"),
     (str(project / "render_night_mini" / "blender_scripts"), "render_night_mini/blender_scripts"),
 ]
+datas += collect_data_files("desktop_notifier")
+
+hiddenimports = ["PySide6.QtSvg"]
+if sys.platform == "darwin":
+    hiddenimports += ["desktop_notifier.backends.macos", "desktop_notifier.backends.macos_support"]
+elif sys.platform.startswith("win"):
+    hiddenimports += ["desktop_notifier.backends.winrt"]
+else:
+    hiddenimports += ["desktop_notifier.backends.dbus"]
 
 a = Analysis(
     [str(project / "run_app.py")],
     pathex=[str(project)],
     binaries=[],
     datas=datas,
-    hiddenimports=["PySide6.QtSvg"],
+    hiddenimports=hiddenimports,
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],

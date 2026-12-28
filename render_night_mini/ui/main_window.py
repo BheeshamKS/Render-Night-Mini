@@ -31,8 +31,9 @@ from ..blender_detect import detect_blenders
 from ..config import SettingsStore
 from ..engine import STATE_PAUSED, STATE_RUNNING, QueueEngine
 from ..models import RenderItem
+from ..notifications import NotificationService
 from ..power import perform_shutdown
-from ..sound import play_todung
+from ..sound import play_shutdown_chime, play_todung
 from ..stay_awake import StayAwake
 from . import theme
 from .theme import LOG_COLORS, LOG_TIMESTAMP, Sizes as S, icon, icon_pixmap, stylesheet
@@ -55,9 +56,16 @@ class MainWindow(QMainWindow):
     """All controls of the app live on this one vertically resizable screen."""
 
     history_loaded = Signal(str)
-    SHUTDOWN_DEFAULT_SECONDS = 10
+    SHUTDOWN_DEFAULT_SECONDS = 30
+    SHUTDOWN_CHIME_INTERVAL_MS = 5000
 
-    def __init__(self, store: SettingsStore | None = None, parent=None):
+    def __init__(
+        self,
+        store: SettingsStore | None = None,
+        parent=None,
+        *,
+        notification_service: Any | None = None,
+    ):
         super().__init__(parent)
         self.store = store or SettingsStore()
         self._running = False
@@ -78,11 +86,23 @@ class MainWindow(QMainWindow):
         self._shutdown_remaining = 0
         self.shutdown_handler: Callable[[], Any] = perform_shutdown
         self.sound_player: Callable[[], Any] = play_todung
+        self.shutdown_chime_player: Callable[[], Any] = play_shutdown_chime
+        self.notification_service = (
+            notification_service if notification_service is not None else NotificationService(self)
+        )
+        self.notification_service.cancel_requested.connect(self._on_notification_cancel_requested)
+        self.notification_service.send_failed.connect(self._on_notification_send_failed)
+        self.notification_service.permission_failed.connect(self._on_notification_permission_failed)
+        self._notification_permission_requested = False
         self.stay_awake = StayAwake()
         self._shutdown_timer = QTimer(self)
         self._shutdown_timer.setInterval(1000)
         self._shutdown_timer.setTimerType(Qt.TimerType.PreciseTimer)
         self._shutdown_timer.timeout.connect(self._on_shutdown_tick)
+        self._shutdown_chime_timer = QTimer(self)
+        self._shutdown_chime_timer.setInterval(self.SHUTDOWN_CHIME_INTERVAL_MS)
+        self._shutdown_chime_timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self._shutdown_chime_timer.timeout.connect(self._play_shutdown_chime)
         self._min_height_timer = QTimer(self)
         self._min_height_timer.setSingleShot(True)
         self._min_height_timer.setInterval(0)
@@ -311,7 +331,7 @@ class MainWindow(QMainWindow):
         self.shutdown_title = QLabel("Queue finished")
         self.shutdown_title.setObjectName("shutdownTitle")
         self.shutdown_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.shutdown_countdown_label = QLabel("Shutting down in 10 seconds")
+        self.shutdown_countdown_label = QLabel("Shutting down in 30 seconds")
         self.shutdown_countdown_label.setObjectName("shutdownCountdown")
         self.shutdown_countdown_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.shutdown_countdown_label.setWordWrap(True)
@@ -499,6 +519,17 @@ class MainWindow(QMainWindow):
     def _on_shutdown_toggled(self, checked: bool) -> None:
         self.store.shutdown_when_done = bool(checked)
         self.store.save()
+        if checked:
+            self._request_notification_permission_once()
+
+    def _request_notification_permission_once(self) -> None:
+        if self._notification_permission_requested:
+            return
+        self._notification_permission_requested = True
+        try:
+            self.notification_service.request_permission()
+        except Exception as exc:
+            self.append_log(f"Notification permission request failed: {exc}", "error")
 
     def _on_sound_toggled(self, checked: bool) -> None:
         self.store.sound = bool(checked)
@@ -846,10 +877,34 @@ class MainWindow(QMainWindow):
             f"Shutting down in {remaining} second{'s' if remaining != 1 else ''}"
         )
 
+    def _on_notification_cancel_requested(self) -> None:
+        self.cancel_shutdown_countdown()
+
+    def _on_notification_send_failed(self, message: str) -> None:
+        self.append_log(f"Shutdown notification failed: {message}", "error")
+
+    def _on_notification_permission_failed(self, message: str) -> None:
+        self.append_log(f"Notification permission request failed: {message}", "error")
+
+    def _play_shutdown_chime(self) -> None:
+        player = self.shutdown_chime_player
+        if callable(player):
+            try:
+                player()
+            except Exception:
+                pass
+
+    def _clear_shutdown_notification(self) -> None:
+        try:
+            self.notification_service.clear_shutdown_notification()
+        except Exception as exc:
+            self.append_log(f"Could not close shutdown notification: {exc}", "error")
+
     def start_shutdown_countdown(self, seconds: int | None = None) -> None:
         total = self.shutdown_countdown_seconds if seconds is None else seconds
         total = max(1, int(total))
         self._shutdown_timer.stop()
+        self._shutdown_chime_timer.stop()
         self._shutdown_remaining = total
         self._update_shutdown_label()
         self._sync_shutdown_overlay_geometry()
@@ -857,10 +912,16 @@ class MainWindow(QMainWindow):
         self.shutdown_overlay.raise_()
         self.shutdown_cancel_button.setFocus(Qt.FocusReason.OtherFocusReason)
         self._shutdown_timer.start()
+        self._shutdown_chime_timer.start()
+        self._play_shutdown_chime()
         self.append_log(
             f"Queue finished. Shutting down in {total} second{'s' if total != 1 else ''}.",
             "warning",
         )
+        try:
+            self.notification_service.show_shutdown_countdown(total)
+        except Exception as exc:
+            self.append_log(f"Shutdown notification failed: {exc}", "error")
 
     def _on_shutdown_tick(self) -> None:
         if self._shutdown_remaining > 0:
@@ -869,7 +930,9 @@ class MainWindow(QMainWindow):
             self._update_shutdown_label()
             return
         self._shutdown_timer.stop()
+        self._shutdown_chime_timer.stop()
         self.shutdown_overlay.hide()
+        self._clear_shutdown_notification()
         self._run_shutdown()
 
     def _run_shutdown(self) -> None:
@@ -895,10 +958,16 @@ class MainWindow(QMainWindow):
             self.append_log("Shutting down now.", "warning")
 
     def cancel_shutdown_countdown(self, log: bool = True) -> None:
-        was_active = self._shutdown_timer.isActive() or self.shutdown_overlay.isVisible()
+        was_active = (
+            self._shutdown_timer.isActive()
+            or self._shutdown_chime_timer.isActive()
+            or self.shutdown_overlay.isVisible()
+        )
         self._shutdown_timer.stop()
+        self._shutdown_chime_timer.stop()
         self.shutdown_overlay.hide()
         self._shutdown_remaining = 0
+        self._clear_shutdown_notification()
         if log and was_active:
             self.append_log("Shutdown cancelled.", "info")
 

@@ -26,7 +26,7 @@ jobs:
       - name: Install build tools
         run: |
           python -m pip install --upgrade pip
-          python -m pip install "PySide6-Essentials>=6.7,<7" "PyInstaller>=6.10,<7"
+          python -m pip install "PySide6-Essentials>=6.7,<7" "PyInstaller>=6.10,<7" "desktop-notifier>=6.3,<7"
 
       - name: Install Qt X11 runtime libraries
         run: |
@@ -48,7 +48,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends xvfb xdotool libegl1 libgl1
           export APPIMAGE_EXTRACT_AND_RUN=1
           export RNM_DATA_DIR="$(mktemp -d)"
-          export RNM_DISABLE_SOUND=1 RNM_DISABLE_STAY_AWAKE=1 RNM_DRY_RUN_SHUTDOWN=1
+          export RNM_DISABLE_SOUND=1 RNM_DISABLE_STAY_AWAKE=1 RNM_DISABLE_NOTIFICATIONS=1 RNM_DRY_RUN_SHUTDOWN=1
           xvfb-run -a -s "-screen 0 800x900x24 -nolisten tcp" bash -c '
             set -euo pipefail
             "./dist/RenderNightMini-${RNM_VERSION}-x86_64.AppImage" > /tmp/rnm-smoke.log 2>&1 &
@@ -89,7 +89,7 @@ jobs:
       - name: Install build tools
         run: |
           python -m pip install --upgrade pip
-          python -m pip install "PySide6-Essentials>=6.7,<7" "PyInstaller>=6.10,<7"
+          python -m pip install "PySide6-Essentials>=6.7,<7" "PyInstaller>=6.10,<7" "desktop-notifier>=6.3,<7"
 
       - name: Build executable
         run: python -m PyInstaller --noconfirm --clean packaging/render-night-mini.spec
@@ -120,13 +120,18 @@ jobs:
       - name: Install build tools
         run: |
           python -m pip install --upgrade pip
-          python -m pip install "PySide6-Essentials>=6.7,<7" "PyInstaller>=6.10,<7"
+          python -m pip install "PySide6-Essentials>=6.7,<7" "PyInstaller>=6.10,<7" "desktop-notifier>=6.3,<7"
 
       - name: Build icon
         run: bash packaging/build_macos_icns.sh packaging/icon.png packaging/icon.icns
 
       - name: Build app bundle
         run: python -m PyInstaller --noconfirm --clean packaging/render-night-mini.spec
+
+      - name: Ad-hoc sign app bundle
+        run: |
+          codesign --force --deep --sign - "dist/Render Night Mini.app"
+          codesign --verify --deep --strict --verbose=2 "dist/Render Night Mini.app"
 
       - name: Build dmg
         run: |
@@ -161,7 +166,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          notes="Unsigned builds for Linux (AppImage), Windows (portable exe) and macOS (dmg)."
+          notes="Unsigned builds for Linux (AppImage), Windows (portable exe) and macOS (dmg, ad-hoc signed)."
           if [[ "${GITHUB_REF_NAME}" == *-* ]]; then
             notes="Alpha pre-release. ${notes}"
             channel=(--prerelease)

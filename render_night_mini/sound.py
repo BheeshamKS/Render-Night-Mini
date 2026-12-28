@@ -1,8 +1,8 @@
-"""Play the short "todung" sound when a file finishes.
+"""Play the finished-file "todung" and the soft shutdown chime.
 
-The sound is an asset WAV played asynchronously through the platform's usual
-command-line player (or winsound on Windows). ``RNM_DISABLE_SOUND`` makes this
-a no-op for tests and automated runs.
+Both sounds are bundled WAV assets played asynchronously through the platform's
+usual command-line player (or winsound on Windows). ``RNM_DISABLE_SOUND`` makes
+both no-ops for tests and automated runs.
 """
 
 from __future__ import annotations
@@ -23,6 +23,10 @@ _players_lock = threading.Lock()
 
 def sound_asset_path() -> Path:
     return package_dir() / "resources" / "todung.wav"
+
+
+def shutdown_chime_asset_path() -> Path:
+    return package_dir() / "resources" / "shutdown_chime.wav"
 
 
 def is_sound_disabled() -> bool:
@@ -63,12 +67,11 @@ def player_command(platform: str | None = None, asset: Path | None = None) -> li
     return None
 
 
-def play_todung() -> bool:
-    """Start playing the finished-file sound without blocking the UI."""
+def _play_asset(path: Path) -> bool:
+    """Start playing one bundled WAV without blocking the UI."""
 
     if is_sound_disabled():
         return False
-    path = sound_asset_path()
     if not path.is_file():
         return False
     if sys.platform.startswith("win"):
@@ -97,3 +100,15 @@ def play_todung() -> bool:
     with _players_lock:
         _players.append(proc)
     return True
+
+
+def play_todung() -> bool:
+    """Start playing the finished-file sound without blocking the UI."""
+
+    return _play_asset(sound_asset_path())
+
+
+def play_shutdown_chime() -> bool:
+    """Start playing the soft shutdown countdown chime without blocking the UI."""
+
+    return _play_asset(shutdown_chime_asset_path())

@@ -9,6 +9,7 @@ description = "A small Blender queue renderer."
 requires-python = ">=3.11"
 dependencies = [
     "PySide6-Essentials>=6.7",
+    "desktop-notifier>=6.3,<7",
 ]
 
 [project.optional-dependencies]

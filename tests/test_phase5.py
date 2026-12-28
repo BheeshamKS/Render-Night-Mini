@@ -413,8 +413,8 @@ def _setup_shutdown(window, store, tmp_path, seconds=1):
 
 
 def test_shutdown_timeout_triggers_after_countdown(window, store, tmp_path, qapp, fast_blend):
-    assert window.shutdown_countdown_seconds == 10
-    assert MainWindow.SHUTDOWN_DEFAULT_SECONDS == 10
+    assert window.shutdown_countdown_seconds == 30
+    assert MainWindow.SHUTDOWN_DEFAULT_SECONDS == 30
     assert window.is_shutdown_countdown_active() is False
     engine, calls = _setup_shutdown(window, store, tmp_path, seconds=1)
     start_queue(window, qapp, fast_blend, tmp_path)

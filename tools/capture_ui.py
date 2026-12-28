@@ -17,6 +17,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ.setdefault("RNM_DRY_RUN_SHUTDOWN", "1")
 os.environ.setdefault("RNM_DISABLE_STAY_AWAKE", "1")
 os.environ.setdefault("RNM_DISABLE_SOUND", "1")
+os.environ.setdefault("RNM_DISABLE_NOTIFICATIONS", "1")
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -125,7 +126,7 @@ def capture_state(name: str, out_dir: Path, qapp: QApplication) -> None:
             window.file_list.rows[1].set_state("done")
             window.set_progress(1.0, None)
             window.append_log("Queue finished: 2 files done.", "success")
-            window.start_shutdown_countdown(10)
+            window.start_shutdown_countdown()
         else:
             raise ValueError(f"Unknown state: {name}")
 
